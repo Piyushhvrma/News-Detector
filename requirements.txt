@@ -1,6 +1,7 @@
-streamlit>=1.32.0
-requests>=2.31.0
-python-dotenv>=1.0.0
-newspaper3k>=0.2.8
-lxml_html_clean>=0.1.0
-duckduckgo-search>=6.1.7
+streamlit
+groq
+requests
+python-dotenv
+newspaper3k
+lxml_html_clean
+duckduckgo-search
