@@ -1,269 +1,561 @@
 import streamlit as st
 import requests
 import json
+import os
+import re
 import time
+from dotenv import load_dotenv
+from newspaper import Article
 
-# ----------------------------
-# Streamlit Page Config
-# ----------------------------
+# =========================================================
+# LOAD ENV VARIABLES
+# =========================================================
+
+load_dotenv()
+API_KEY = os.getenv("GEMINI_API_KEY")
+
+# =========================================================
+# PAGE CONFIG
+# =========================================================
+
 st.set_page_config(
-    page_title="📰 AI News Analyst",
+    page_title="AI News Intelligence",
+    page_icon="🧠",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="collapsed"
 )
 
-# ----------------------------
-# Custom CSS for a modern look
-# ----------------------------
+# =========================================================
+# CUSTOM CSS
+# =========================================================
+
 st.markdown("""
 <style>
-    /* Main app styling */
-    .stApp {
-        background-color: #f0f2f6;
-    }
-    
-    /* Title */
-    .st-emotion-cache-10trblm {
-        color: #1a1a1a;
-    }
 
-    /* Sidebar */
-    .st-emotion-cache-16txtl3 {
-        background-color: #ffffff;
-        border-right: 1px solid #e0e0e0;
-    }
-    
-    /* Text Area */
-    .stTextArea textarea {
-        background-color: #ffffff;
-        border: 1px solid #e0e0e0;
-        border-radius: 8px;
-    }
-    
-    /* Button */
-    .stButton button {
-        background-color: #0068c9;
-        color: white;
-        border-radius: 8px;
-        border: none;
-        font-weight: bold;
-    }
-    .stButton button:hover {
-        background-color: #0056b3;
-        color: white;
-    }
-    
-    /* Result tabs */
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 2px;
-    }
-    .stTabs [data-baseweb="tab"] {
-        background-color: #f0f2f6;
-        border-radius: 8px 8px 0 0;
-    }
-    .stTabs [aria-selected="true"] {
-        background-color: #ffffff;
-    }
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap');
 
-    /* Result Box */
-    .result-box {
-        background-color: #ffffff;
-        padding: 20px;
-        border-radius: 8px;
-        border: 1px solid #e0e0e0;
-        min-height: 200px;
-    }
-    
-    /* Source/Citation styling */
-    .source-link {
-        color: #0068c9;
-        text-decoration: none;
-    }
-    .source-title {
-        font-weight: bold;
-        color: #333;
-    }
-    .source-item {
-        margin-bottom: 10px;
-        padding: 10px;
-        background-color: #f9f9f9;
-        border-radius: 5px;
-    }
+html, body, [class*="css"] {
+    font-family: 'Inter', sans-serif;
+}
+
+.stApp {
+    background:
+        radial-gradient(circle at top left, rgba(56,189,248,0.15), transparent 30%),
+        radial-gradient(circle at top right, rgba(139,92,246,0.15), transparent 30%),
+        linear-gradient(135deg, #020617, #0f172a, #111827);
+    color: white;
+}
+
+/* Hide Streamlit */
+
+#MainMenu {
+    visibility: hidden;
+}
+
+footer {
+    visibility: hidden;
+}
+
+header {
+    visibility: hidden;
+}
+
+/* Main Layout */
+
+.block-container {
+    padding-top: 2rem;
+    padding-bottom: 2rem;
+}
+
+/* Title */
+
+.main-title {
+    font-size: 4rem;
+    font-weight: 900;
+    line-height: 1;
+    background: linear-gradient(to right, #38bdf8, #8b5cf6, #ec4899);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    margin-bottom: 10px;
+}
+
+.subtitle {
+    color: #cbd5e1;
+    font-size: 1.15rem;
+    margin-bottom: 35px;
+}
+
+/* Glass Card */
+
+.glass-card {
+    background: rgba(255,255,255,0.07);
+    backdrop-filter: blur(18px);
+    border-radius: 28px;
+    border: 1px solid rgba(255,255,255,0.08);
+    padding: 28px;
+    margin-bottom: 25px;
+    box-shadow: 0 8px 32px rgba(0,0,0,0.35);
+}
+
+/* Metric Card */
+
+.metric-card {
+    background: rgba(255,255,255,0.07);
+    backdrop-filter: blur(14px);
+    border-radius: 24px;
+    padding: 28px;
+    text-align: center;
+    border: 1px solid rgba(255,255,255,0.06);
+    transition: 0.3s ease;
+}
+
+.metric-card:hover {
+    transform: translateY(-4px);
+    border: 1px solid rgba(56,189,248,0.3);
+}
+
+.metric-title {
+    color: #cbd5e1;
+    font-size: 1rem;
+    margin-bottom: 12px;
+}
+
+.metric-value {
+    font-size: 3rem;
+    font-weight: 800;
+    color: #38bdf8;
+}
+
+/* Verdict */
+
+.verdict-card {
+    background: linear-gradient(
+        135deg,
+        rgba(56,189,248,0.18),
+        rgba(139,92,246,0.18)
+    );
+    border-radius: 26px;
+    padding: 30px;
+    margin-bottom: 25px;
+    border: 1px solid rgba(255,255,255,0.08);
+}
+
+/* Button */
+
+.stButton button {
+    width: 100%;
+    height: 64px;
+    border-radius: 18px;
+    border: none;
+    background: linear-gradient(135deg, #0ea5e9, #8b5cf6);
+    color: white;
+    font-size: 1.1rem;
+    font-weight: 700;
+    transition: all 0.3s ease;
+}
+
+.stButton button:hover {
+    transform: scale(1.01);
+    box-shadow: 0 10px 35px rgba(139,92,246,0.4);
+}
+
+/* Text Area */
+
+textarea {
+    background: rgba(15,23,42,0.8) !important;
+    color: white !important;
+    border-radius: 18px !important;
+    border: 1px solid rgba(255,255,255,0.08) !important;
+}
+
+/* Input */
+
+input {
+    background: rgba(15,23,42,0.8) !important;
+    color: white !important;
+}
+
+/* Tabs */
+
+.stTabs [data-baseweb="tab-list"] {
+    gap: 12px;
+}
+
+.stTabs [data-baseweb="tab"] {
+    background: rgba(255,255,255,0.06);
+    border-radius: 16px;
+    padding: 12px 24px;
+    color: white;
+}
+
+.stTabs [aria-selected="true"] {
+    background: linear-gradient(135deg, #0ea5e9, #8b5cf6);
+}
+
+/* Badge */
+
+.badge {
+    display: inline-block;
+    padding: 8px 16px;
+    border-radius: 999px;
+    background: rgba(56,189,248,0.15);
+    color: #38bdf8;
+    font-weight: 600;
+    margin-top: 10px;
+}
 
 </style>
 """, unsafe_allow_html=True)
 
-# ----------------------------
-# AI System Prompt
-# ----------------------------
+# =========================================================
+# SYSTEM PROMPT
+# =========================================================
+
 SYSTEM_PROMPT = """
-You are an expert, meticulous, and unbiased AI News Analyst. Your sole purpose is to analyze a news article provided by the user and determine its authenticity and bias.
+You are an advanced AI-powered News Verification Assistant.
 
-You MUST use the provided Google Search tool. Your analysis is worthless without real-time, external verification.
+Analyze the article carefully.
 
-**Analysis Steps:**
-1.  **Identify Core Claims:** What are the central factual claims of the article (who, what, when, where, why)?
-2.  **Search & Corroborate:** Use Google Search to find these core claims on high-authority, independent news domains (e.g., Reuters, AP, BBC, NYT, WSJ).
-3.  **Search for Debunks:** Actively search for the claims on fact-checking websites (e.g., Snopes, PolitiFact, FactCheck.org, AP Fact Check).
-4.  **Analyze Tone & Bias:** Analyze the provided text for emotionally manipulative language, loaded words, or one-sided framing.
-5.  **Formulate Verdict:** Based on your findings, provide a clear verdict.
+Tasks:
+1. Detect fake or misleading information.
+2. Detect manipulation or sensationalism.
+3. Detect category.
+4. Detect political/media bias.
+5. Generate confidence scores.
+6. Explain findings clearly.
 
-**Response Format:**
-You MUST provide your response in this exact Markdown format:
+Return EXACTLY in this format:
 
-**Verdict:** [Choose one: ✅ **Verified**, ⚠️ **Unproven**, 🟠 **Misleading/Out of Context**, ❌ **Likely False**]
+Category: <category>
 
-**Analysis:**
-* **[Bullet point 1 - Your main finding]**
-* **[Bullet point 2 - Details on corroboration or lack thereof]**
-* **[Bullet point 3 - Analysis of bias, tone, or other red flags]**
-* **[Bullet point 4 - Any other relevant findings]**
+Authenticity Score: <0-100>
+
+Bias Score: <0-100>
+
+Confidence Score: <0-100>
+
+Verdict: <short verdict>
+
+Detailed Analysis:
+- point 1
+- point 2
+- point 3
+- point 4
+
+Final Conclusion:
+<final conclusion>
 """
 
-# ----------------------------
-# Gemini API Call Function
-# ----------------------------
-def get_gemini_analysis(api_key, article_text):
-    if not api_key:
-        st.error("API key is missing. Please enter your API key in the sidebar.")
-        return None, None
+# =========================================================
+# ARTICLE EXTRACTION
+# =========================================================
 
-    api_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key={api_key}"
-    headers = {'Content-Type': 'application/json'}
-    
-    payload = {
-        "contents": [{"parts": [{"text": article_text}]}],
-        "tools": [{"google_search": {}}],
-        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+
+def extract_article(url):
+
+    try:
+
+        article = Article(url)
+        article.download()
+        article.parse()
+
+        return article.text
+
+    except:
+        return None
+
+# =========================================================
+# GEMINI ANALYSIS
+# =========================================================
+
+
+def get_analysis(text):
+
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={API_KEY}"
+
+    headers = {
+        "Content-Type": "application/json"
     }
 
-    max_retries = 3
-    backoff_time = 2  # Start with 2 seconds
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "text": text
+                    }
+                ]
+            }
+        ],
+        "systemInstruction": {
+            "parts": [
+                {
+                    "text": SYSTEM_PROMPT
+                }
+            ]
+        }
+    }
 
-    for attempt in range(max_retries):
+    retries = 3
+    wait_time = 3
+
+    for attempt in range(retries):
+
         try:
-            response = requests.post(api_url, headers=headers, data=json.dumps(payload), timeout=120)
-            
+
+            response = requests.post(
+                endpoint,
+                headers=headers,
+                data=json.dumps(payload),
+                timeout=120
+            )
+
             if response.status_code == 429:
-                # Rate limited
-                st.warning(f"Rate limited. Retrying in {backoff_time} seconds...")
-                time.sleep(backoff_time)
-                backoff_time *= 2  # Exponential backoff
-                continue
+
+                if attempt < retries - 1:
+                    time.sleep(wait_time)
+                    wait_time *= 2
+                    continue
 
             response.raise_for_status()
-            response_json = response.json()
-            
-            # --- Extract Text ---
-            candidate = response_json.get("candidates", [])[0]
-            if "content" not in candidate:
-                return "Error: The model's response was blocked. The input may contain sensitive content or the model's safety settings were triggered.", None
-                
-            text_response = candidate.get("content", {}).get("parts", [])[0].get("text", "")
-            
-            # --- Extract Sources ---
-            grounding_metadata = candidate.get("groundingMetadata", {})
-            sources = []
-            if "groundingAttributions" in grounding_metadata:
-                for attribution in grounding_metadata["groundingAttributions"]:
-                    if "web" in attribution:
-                        sources.append({
-                            "title": attribution["web"].get("title", "No Title Found"),
-                            "uri": attribution["web"].get("uri", "#")
-                        })
-            
-            if not text_response:
-                text_response = "Error: Received an empty response. The model may have had an issue."
 
-            return text_response, sources
+            result = response.json()
 
-        except requests.exceptions.HTTPError as http_err:
-            return f"Error: HTTP Error. Status: {http_err.response.status_code}. Details: {http_err.response.text}", None
-        except requests.exceptions.RequestException as req_err:
-            return f"Error: Network connection failed: {req_err}", None
-        except (json.JSONDecodeError, KeyError, IndexError) as e:
-            st.error(f"Error parsing AI response: {e} - Response: {response.text}")
-            return "Error: Could not parse the AI's response.", None
+            candidate = result["candidates"][0]
 
-    return "Error: The request timed out after multiple retries. The server might be busy.", None
+            analysis = candidate["content"]["parts"][0]["text"]
+
+            return analysis
+
+        except Exception as e:
+
+            if attempt == retries - 1:
+                raise e
+
+            time.sleep(wait_time)
+            wait_time *= 2
+
+# =========================================================
+# PARSE FUNCTIONS
+# =========================================================
 
 
-# ----------------------------
-# Streamlit UI
-# ----------------------------
+def extract_score(text, label):
 
-# --- Sidebar ---
-with st.sidebar:
-    st.header("🔑 API Configuration")
-    st.markdown("You need a Google Gemini API key to use this app.")
-    api_key = st.text_input("Enter your Google Gemini API Key:", type="password", help="Get your free key from Google AI Studio")
-    if not api_key:
-        st.warning("Please enter your API key to activate the analysis.")
-    st.markdown("[Get your API key from Google AI Studio](https://aistudio.google.com/app/apikey)")
-    st.markdown("---")
-    st.subheader("Why this is better:")
-    st.markdown("""
-    * **Old Way (Static):** Used an old `.csv` file. It was "blind" to new events and could only guess based on writing style.
-    * **New Way (Dynamic):** Uses a live AI with **Google Search**. It can check facts against *today's* news and provide real-time evidence.
-    """)
+    pattern = rf"{label}:\s*(\d+)"
 
-# --- Main Page ---
-st.title("📰 AI News Analyst")
-st.markdown("Beyond 'Fake' or 'Real': Get a Real-Time Analysis with Verifiable Sources.")
+    match = re.search(pattern, text)
 
-st.markdown("### 1. Paste Your Article")
-user_input = st.text_area("Paste the full news article text here:", height=250, 
-                          placeholder="Example: 'A new study from Harvard University claims that coffee can make you fly...'")
+    if match:
+        return int(match.group(1))
 
-if st.button("🚀 Analyze Article Now"):
-    if not api_key:
-        st.error("Please enter your Gemini API key in the sidebar to proceed.")
-    elif not user_input.strip() or len(user_input.strip()) < 50:
-        st.warning("⚠️ Please paste the full text of the article (at least 50 characters) to get a proper analysis.")
+    return 0
+
+
+def extract_value(text, label):
+
+    pattern = rf"{label}:\s*(.*)"
+
+    match = re.search(pattern, text)
+
+    if match:
+        return match.group(1)
+
+    return "Unknown"
+
+# =========================================================
+# HEADER
+# =========================================================
+
+
+st.markdown(
+    '<div class="main-title">AI News Intelligence</div>',
+    unsafe_allow_html=True
+)
+
+st.markdown(
+    '<div class="subtitle">Advanced AI-powered real-time news verification and bias analysis platform.</div>',
+    unsafe_allow_html=True
+)
+
+# =========================================================
+# INPUT CARD
+# =========================================================
+
+st.markdown('<div class="glass-card">', unsafe_allow_html=True)
+
+input_option = st.radio(
+    "Choose Input Method",
+    ["📄 Paste Article", "🔗 News URL"],
+    horizontal=True
+)
+
+article_text = ""
+
+if input_option == "📄 Paste Article":
+
+    article_text = st.text_area(
+        "Paste News Article",
+        height=320,
+        placeholder="Paste complete news article here..."
+    )
+
+else:
+
+    url_input = st.text_input(
+        "Enter Article URL"
+    )
+
+    if url_input:
+
+        with st.spinner("Extracting article..."):
+
+            article_text = extract_article(url_input)
+
+            if article_text:
+
+                st.success("Article extracted successfully.")
+
+                st.text_area(
+                    "Extracted Article",
+                    article_text,
+                    height=320
+                )
+
+            else:
+
+                st.error("Failed to extract article.")
+
+st.markdown('</div>', unsafe_allow_html=True)
+
+# =========================================================
+# BUTTON
+# =========================================================
+
+if st.button("🚀 Analyze News Intelligence"):
+
+    if not API_KEY:
+
+        st.error("API key missing inside .env")
+
+    elif not article_text or len(article_text) < 50:
+
+        st.warning("Please provide valid article.")
+
     else:
-        with st.spinner("🧠 AI is performing live searches and analyzing the article... This may take a moment."):
-            analysis, sources = get_gemini_analysis(api_key, user_input)
-            
-            st.markdown("### 2. Analysis Results")
-            
-            tab1, tab2, tab3 = st.tabs(["🔍 AI Analysis & Verdict", "📚 Sources Found", "⚠️ How This Works (Disclaimer)"])
-            
-            with tab1:
-                st.markdown('<div class="result-box">', unsafe_allow_html=True)
-                if analysis:
-                    st.markdown(analysis)
-                else:
-                    st.error("Could not retrieve analysis. Please try again.")
-                st.markdown('</div>', unsafe_allow_html=True)
-            
-            with tab2:
-                st.markdown('<div class="result-box">', unsafe_allow_html=True)
-                if sources:
-                    st.markdown(f"**The AI found {len(sources)} sources to corroborate its analysis:**")
-                    st.markdown("---")
-                    for i, source in enumerate(sources):
-                        st.markdown(f"""
-                        <div class="source-item">
-                            <span class="source-title">{i+1}. {source['title']}</span><br>
-                            <a href="{source['uri']}" target="_blank" class="source-link">{source['uri']}</a>
-                        </div>
-                        """, unsafe_allow_html=True)
-                elif "Error" not in (analysis or ""):
-                    st.info("The AI completed its analysis without needing to cite specific external web sources, or no external sources were found for the claims.")
-                else:
-                    st.info("No sources to display.")
-                st.markdown('</div>', unsafe_allow_html=True)
-            
-            with tab3:
-                st.markdown('<div class="result-box">', unsafe_allow_html=True)
-                st.warning("**Important Limitation: No AI is 100% Accurate**")
-                st.markdown("""
-                This tool is an *analyst*, not an *oracle*. It is designed to assist a human (you) by doing rapid research and analysis.
-                
-                * **Always** read the AI's analysis and check the sources yourself.
-                * The verdict is based on information available on the public internet *at this moment*.
-                * "Fake news" is designed to be deceptive. A well-written fake article may temporarily trick both people and AI.
-                
-                **For your presentation:** Explain that the *real power* of this tool is the **transparent analysis** and **verifiable sources**, not just a simple "fake" or "real" label.
-                """)
-                st.markdown('</div>', unsafe_allow_html=True)
+
+        try:
+
+            trimmed_text = article_text[:7000]
+
+            with st.spinner("AI is analyzing the article..."):
+
+                analysis = get_analysis(trimmed_text)
+
+            authenticity = extract_score(
+                analysis,
+                "Authenticity Score"
+            )
+
+            bias = extract_score(
+                analysis,
+                "Bias Score"
+            )
+
+            confidence = extract_score(
+                analysis,
+                "Confidence Score"
+            )
+
+            category = extract_value(
+                analysis,
+                "Category"
+            )
+
+            verdict = extract_value(
+                analysis,
+                "Verdict"
+            )
+
+            # =========================================================
+            # VERDICT
+            # =========================================================
+
+            st.markdown(f'''
+            <div class="verdict-card">
+                <h2>🧾 Final Verdict</h2>
+                <h3>{verdict}</h3>
+                <div class="badge">{category}</div>
+            </div>
+            ''', unsafe_allow_html=True)
+
+            # =========================================================
+            # METRICS
+            # =========================================================
+
+            col1, col2, col3 = st.columns(3)
+
+            with col1:
+
+                st.markdown(f'''
+                <div class="metric-card">
+                    <div class="metric-title">
+                    Authenticity
+                    </div>
+                    <div class="metric-value">
+                    {authenticity}
+                    </div>
+                </div>
+                ''', unsafe_allow_html=True)
+
+            with col2:
+
+                st.markdown(f'''
+                <div class="metric-card">
+                    <div class="metric-title">
+                    Bias
+                    </div>
+                    <div class="metric-value">
+                    {bias}
+                    </div>
+                </div>
+                ''', unsafe_allow_html=True)
+
+            with col3:
+
+                st.markdown(f'''
+                <div class="metric-card">
+                    <div class="metric-title">
+                    Confidence
+                    </div>
+                    <div class="metric-value">
+                    {confidence}
+                    </div>
+                </div>
+                ''', unsafe_allow_html=True)
+
+            st.markdown("<br>", unsafe_allow_html=True)
+
+            # =========================================================
+            # ANALYSIS
+            # =========================================================
+
+            st.markdown(
+                '<div class="glass-card">',
+                unsafe_allow_html=True
+            )
+
+            st.markdown("## 🧠 Detailed AI Analysis")
+
+            st.markdown(analysis)
+
+            st.markdown(
+                '</div>',
+                unsafe_allow_html=True
+            )
+
+        except Exception:
+
+            st.error(
+                "API limit reached. Please wait a few seconds and try again."
+            )
