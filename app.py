@@ -1,561 +1,293 @@
 import streamlit as st
-import requests
-import json
 import os
+import json
 import re
-import time
+from datetime import datetime
 from dotenv import load_dotenv
-from newspaper import Article
 
-# =========================================================
-# LOAD ENV VARIABLES
-# =========================================================
+# Official Native SDK Import
+from groq import Groq
+
+try:
+    from newspaper import Article
+    NEWSPAPER_AVAILABLE = True
+except ImportError:
+    NEWSPAPER_AVAILABLE = False
+
+try:
+    from duckduckgo_search import DDGS
+    DDG_AVAILABLE = True
+except ImportError:
+    DDG_AVAILABLE = False
 
 load_dotenv()
-API_KEY = os.getenv("GEMINI_API_KEY")
-
-# =========================================================
-# PAGE CONFIG
-# =========================================================
+GROQ_API_TOKEN = os.getenv("GROQ_API_KEY", "")
 
 st.set_page_config(
-    page_title="AI News Intelligence",
-    page_icon="🧠",
+    page_title="Detect Fake News Engine",
+    page_icon="🔍",
     layout="wide",
-    initial_sidebar_state="collapsed"
+    initial_sidebar_state="expanded"
 )
 
-# =========================================================
-# CUSTOM CSS
-# =========================================================
-
+# Minimalist Ultra-Modern Dark Theme CSS
 st.markdown("""
 <style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap');
-
-html, body, [class*="css"] {
-    font-family: 'Inter', sans-serif;
+:root {
+    --bg: #090d16;
+    --surface: #0f172a;
+    --border: rgba(255, 255, 255, 0.08);
+    --accent: #00f2fe;
+    --text: #f8fafc;
+    --muted: #64748b;
+    --green: #10b981;
+    --yellow: #f59e0b;
+    --red: #ef4444;
 }
 
-.stApp {
-    background:
-        radial-gradient(circle at top left, rgba(56,189,248,0.15), transparent 30%),
-        radial-gradient(circle at top right, rgba(139,92,246,0.15), transparent 30%),
-        linear-gradient(135deg, #020617, #0f172a, #111827);
-    color: white;
+html, body, [class*="css"] { 
+    font-family: 'Inter', sans-serif; 
+    background-color: var(--bg) !important; 
+    color: var(--text); 
 }
 
-/* Hide Streamlit */
+.stApp { background: var(--bg); }
+#MainMenu, footer, header { visibility: hidden; }
 
-#MainMenu {
-    visibility: hidden;
+/* Clean Typography Header */
+.header-container { text-align: center; padding: 2.5rem 0 1.5rem 0; }
+.main-title { font-size: 2.8rem; font-weight: 700; color: var(--text); letter-spacing: -0.03em; margin: 0; }
+.sub-title { color: var(--muted); font-size: 1rem; margin-top: 0.4rem; }
+
+/* Modern Input Workspace Cards */
+.input-card { 
+    background: #0f172a;
+    border: 1px solid var(--border); 
+    border-radius: 12px; 
+    padding: 20px; 
+    margin-bottom: 20px;
 }
+.input-header { font-size: 1.1rem; font-weight: 600; color: var(--text); margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }
 
-footer {
-    visibility: hidden;
+/* Metrics Panel Layout */
+.metric-card { background: #0f172a; border: 1px solid var(--border); border-radius: 12px; padding: 20px; text-align: center; }
+.metric-value { font-size: 2.6rem; font-weight: 700; line-height: 1; margin-bottom: 4px; }
+
+.verdict-banner { border-radius: 12px; padding: 20px; margin-bottom: 25px; border-left: 4px solid; font-size: 1.05rem; background: #0f172a; }
+.v-Credible { border-color: var(--green); color: #a7f3d0; }
+.v-Questionable { border-color: var(--yellow); color: #fde68a; }
+.v-Fake { border-color: var(--red); color: #fca5a5; }
+
+/* Sleek Minimalist Action Button */
+.stButton > button { 
+    width: 100%; height: 48px; 
+    background: var(--text) !important; 
+    color: var(--bg) !important; 
+    border: none !important; 
+    border-radius: 8px !important; 
+    font-weight: 600 !important; 
+    font-size: 1rem !important;
+    transition: all 0.2s ease;
 }
-
-header {
-    visibility: hidden;
+.stButton > button:hover {
+    background: var(--accent) !important;
+    box-shadow: 0 0 20px rgba(0, 242, 254, 0.3);
 }
-
-/* Main Layout */
-
-.block-container {
-    padding-top: 2rem;
-    padding-bottom: 2rem;
-}
-
-/* Title */
-
-.main-title {
-    font-size: 4rem;
-    font-weight: 900;
-    line-height: 1;
-    background: linear-gradient(to right, #38bdf8, #8b5cf6, #ec4899);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    margin-bottom: 10px;
-}
-
-.subtitle {
-    color: #cbd5e1;
-    font-size: 1.15rem;
-    margin-bottom: 35px;
-}
-
-/* Glass Card */
-
-.glass-card {
-    background: rgba(255,255,255,0.07);
-    backdrop-filter: blur(18px);
-    border-radius: 28px;
-    border: 1px solid rgba(255,255,255,0.08);
-    padding: 28px;
-    margin-bottom: 25px;
-    box-shadow: 0 8px 32px rgba(0,0,0,0.35);
-}
-
-/* Metric Card */
-
-.metric-card {
-    background: rgba(255,255,255,0.07);
-    backdrop-filter: blur(14px);
-    border-radius: 24px;
-    padding: 28px;
-    text-align: center;
-    border: 1px solid rgba(255,255,255,0.06);
-    transition: 0.3s ease;
-}
-
-.metric-card:hover {
-    transform: translateY(-4px);
-    border: 1px solid rgba(56,189,248,0.3);
-}
-
-.metric-title {
-    color: #cbd5e1;
-    font-size: 1rem;
-    margin-bottom: 12px;
-}
-
-.metric-value {
-    font-size: 3rem;
-    font-weight: 800;
-    color: #38bdf8;
-}
-
-/* Verdict */
-
-.verdict-card {
-    background: linear-gradient(
-        135deg,
-        rgba(56,189,248,0.18),
-        rgba(139,92,246,0.18)
-    );
-    border-radius: 26px;
-    padding: 30px;
-    margin-bottom: 25px;
-    border: 1px solid rgba(255,255,255,0.08);
-}
-
-/* Button */
-
-.stButton button {
-    width: 100%;
-    height: 64px;
-    border-radius: 18px;
-    border: none;
-    background: linear-gradient(135deg, #0ea5e9, #8b5cf6);
-    color: white;
-    font-size: 1.1rem;
-    font-weight: 700;
-    transition: all 0.3s ease;
-}
-
-.stButton button:hover {
-    transform: scale(1.01);
-    box-shadow: 0 10px 35px rgba(139,92,246,0.4);
-}
-
-/* Text Area */
-
-textarea {
-    background: rgba(15,23,42,0.8) !important;
-    color: white !important;
-    border-radius: 18px !important;
-    border: 1px solid rgba(255,255,255,0.08) !important;
-}
-
-/* Input */
-
-input {
-    background: rgba(15,23,42,0.8) !important;
-    color: white !important;
-}
-
-/* Tabs */
-
-.stTabs [data-baseweb="tab-list"] {
-    gap: 12px;
-}
-
-.stTabs [data-baseweb="tab"] {
-    background: rgba(255,255,255,0.06);
-    border-radius: 16px;
-    padding: 12px 24px;
-    color: white;
-}
-
-.stTabs [aria-selected="true"] {
-    background: linear-gradient(135deg, #0ea5e9, #8b5cf6);
-}
-
-/* Badge */
-
-.badge {
-    display: inline-block;
-    padding: 8px 16px;
-    border-radius: 999px;
-    background: rgba(56,189,248,0.15);
-    color: #38bdf8;
-    font-weight: 600;
-    margin-top: 10px;
-}
-
 </style>
 """, unsafe_allow_html=True)
 
-# =========================================================
-# SYSTEM PROMPT
-# =========================================================
+# Shared Multi-Page Session Cache Memory
+if "history" not in st.session_state:
+    st.session_state.history = []
+if "active_result" not in st.session_state:
+    st.session_state.active_result = None
 
-SYSTEM_PROMPT = """
-You are an advanced AI-powered News Verification Assistant.
+st.markdown('<div class="header-container"><div class="main-title">Detect Fake News Engine</div><div class="sub-title">Real-time credibility verification and automated source mapping</div></div>', unsafe_allow_html=True)
 
-Analyze the article carefully.
+# Grid Layout Split
+col_left, col_right = st.columns(2)
 
-Tasks:
-1. Detect fake or misleading information.
-2. Detect manipulation or sensationalism.
-3. Detect category.
-4. Detect political/media bias.
-5. Generate confidence scores.
-6. Explain findings clearly.
+with col_left:
+    st.markdown('<div class="input-card">', unsafe_allow_html=True)
+    st.markdown('<div class="input-header">📄 Paste Text Context</div>',
+                unsafe_allow_html=True)
+    pasted_text = st.text_area("Plain Text Context", height=140,
+                               placeholder="Paste article content, headlines, or statements to analyze...", label_visibility="collapsed")
+    st.markdown('</div>', unsafe_allow_html=True)
 
-Return EXACTLY in this format:
+with col_right:
+    st.markdown('<div class="input-card">', unsafe_allow_html=True)
+    st.markdown('<div class="input-header">🔗 Scan Web Link</div>',
+                unsafe_allow_html=True)
+    pasted_url = st.text_input(
+        "Direct Web URL Source", placeholder="Enter a news URL link to automatically extract text...", label_visibility="collapsed")
+    st.markdown('<p style="color:var(--muted); font-size:0.85rem; margin-top:38px;">Leave blank to default to the plain text box container input value.</p>', unsafe_allow_html=True)
+    st.markdown('</div>', unsafe_allow_html=True)
 
-Category: <category>
-
-Authenticity Score: <0-100>
-
-Bias Score: <0-100>
-
-Confidence Score: <0-100>
-
-Verdict: <short verdict>
-
-Detailed Analysis:
-- point 1
-- point 2
-- point 3
-- point 4
-
-Final Conclusion:
-<final conclusion>
-"""
-
-# =========================================================
-# ARTICLE EXTRACTION
-# =========================================================
+selected_topic_category = st.selectbox("📂 Filter by Category Scope", [
+                                       "All-Detect", "Sports", "Politics", "Technology", "Science", "Business & Economy", "World News"])
 
 
-def extract_article(url):
+def run_groq_sdk_inference(text_content, category_scope):
+    if not GROQ_API_TOKEN:
+        raise ValueError(
+            "The GROQ_API_KEY environment variable is missing from your secure .env configuration file.")
 
-    try:
+    client = Groq(api_key=GROQ_API_TOKEN)
 
-        article = Article(url)
-        article.download()
-        article.parse()
+    prompt = f"""Analyze the provided news content under the category context: '{category_scope}'.
+    Return a structural JSON string containing these parameters exactly. Do not wrap output inside markdown blocks.
 
-        return article.text
+    JSON Format Schema:
+    {{
+      "category": "Topic Category Name",
+      "authenticity_score": 80,
+      "bias_score": 20,
+      "verdict": "Credible" or "Questionable" or "Fake",
+      "headline_status": "Provide an in-depth breakdown explaining why this headline claim is wrong, accurate, or deceptive.",
+      "key_findings": ["Analytical insight item 1", "Analytical insight item 2"],
+      "red_flags": ["Anomaly flag 1"]
+    }}"""
 
-    except:
-        return None
-
-# =========================================================
-# GEMINI ANALYSIS
-# =========================================================
-
-
-def get_analysis(text):
-
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={API_KEY}"
-
-    headers = {
-        "Content-Type": "application/json"
-    }
-
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {
-                        "text": text
-                    }
-                ]
-            }
+    completion = client.chat.completions.create(
+        model="llama-3.3-70b-versatile",
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": text_content[:5000]}
         ],
-        "systemInstruction": {
-            "parts": [
-                {
-                    "text": SYSTEM_PROMPT
-                }
-            ]
-        }
-    }
-
-    retries = 3
-    wait_time = 3
-
-    for attempt in range(retries):
-
-        try:
-
-            response = requests.post(
-                endpoint,
-                headers=headers,
-                data=json.dumps(payload),
-                timeout=120
-            )
-
-            if response.status_code == 429:
-
-                if attempt < retries - 1:
-                    time.sleep(wait_time)
-                    wait_time *= 2
-                    continue
-
-            response.raise_for_status()
-
-            result = response.json()
-
-            candidate = result["candidates"][0]
-
-            analysis = candidate["content"]["parts"][0]["text"]
-
-            return analysis
-
-        except Exception as e:
-
-            if attempt == retries - 1:
-                raise e
-
-            time.sleep(wait_time)
-            wait_time *= 2
-
-# =========================================================
-# PARSE FUNCTIONS
-# =========================================================
-
-
-def extract_score(text, label):
-
-    pattern = rf"{label}:\s*(\d+)"
-
-    match = re.search(pattern, text)
-
-    if match:
-        return int(match.group(1))
-
-    return 0
-
-
-def extract_value(text, label):
-
-    pattern = rf"{label}:\s*(.*)"
-
-    match = re.search(pattern, text)
-
-    if match:
-        return match.group(1)
-
-    return "Unknown"
-
-# =========================================================
-# HEADER
-# =========================================================
-
-
-st.markdown(
-    '<div class="main-title">AI News Intelligence</div>',
-    unsafe_allow_html=True
-)
-
-st.markdown(
-    '<div class="subtitle">Advanced AI-powered real-time news verification and bias analysis platform.</div>',
-    unsafe_allow_html=True
-)
-
-# =========================================================
-# INPUT CARD
-# =========================================================
-
-st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-
-input_option = st.radio(
-    "Choose Input Method",
-    ["📄 Paste Article", "🔗 News URL"],
-    horizontal=True
-)
-
-article_text = ""
-
-if input_option == "📄 Paste Article":
-
-    article_text = st.text_area(
-        "Paste News Article",
-        height=320,
-        placeholder="Paste complete news article here..."
+        temperature=0.1
     )
+    return completion.choices[0].message.content
 
+
+def fetch_live_duck_cross_references(search_query):
+    if not DDG_AVAILABLE:
+        return []
+    try:
+        with DDGS() as ddgs:
+            return [story for story in ddgs.news(search_query, max_results=3)]
+    except:
+        return []
+
+
+# Router Node Handler Logic
+target_evaluation_text = ""
+if pasted_url and pasted_url.strip().startswith("http"):
+    with st.spinner("Scraping webpage text structures..."):
+        if NEWSPAPER_AVAILABLE:
+            try:
+                article = Article(pasted_url.strip())
+                article.download()
+                article.parse()
+                if len(article.text) > 30:
+                    target_evaluation_text = article.text
+            except:
+                pass
+        if not target_evaluation_text:
+            try:
+                import requests
+                r = requests.get(pasted_url.strip(), timeout=8, headers={
+                                 "User-Agent": "Mozilla/5.0"})
+                text_block = re.sub(r"<[^>]+>", " ", r.text)
+                target_evaluation_text = re.sub(
+                    r"\s+", " ", text_block).strip()[:4000]
+            except:
+                pass
 else:
+    target_evaluation_text = pasted_text
 
-    url_input = st.text_input(
-        "Enter Article URL"
-    )
-
-    if url_input:
-
-        with st.spinner("Extracting article..."):
-
-            article_text = extract_article(url_input)
-
-            if article_text:
-
-                st.success("Article extracted successfully.")
-
-                st.text_area(
-                    "Extracted Article",
-                    article_text,
-                    height=320
-                )
-
-            else:
-
-                st.error("Failed to extract article.")
-
-st.markdown('</div>', unsafe_allow_html=True)
-
-# =========================================================
-# BUTTON
-# =========================================================
-
-if st.button("🚀 Analyze News Intelligence"):
-
-    if not API_KEY:
-
-        st.error("API key missing inside .env")
-
-    elif not article_text or len(article_text) < 50:
-
-        st.warning("Please provide valid article.")
-
+st.markdown("<br>", unsafe_allow_html=True)
+if st.button("Analyze Content Credibility"):
+    if not target_evaluation_text.strip():
+        st.error(
+            "Input Error: Please paste text context or enter an online link to parse.")
     else:
+        with st.spinner("Evaluating data metrics against current open global indexes..."):
+            try:
+                raw_json_output = run_groq_sdk_inference(
+                    target_evaluation_text, selected_topic_category)
+                parsed_metrics = json.loads(raw_json_output)
 
-        try:
+                slug_query = target_evaluation_text[:80].replace("\n", " ")
+                live_news_references = fetch_live_duck_cross_references(
+                    slug_query)
 
-            trimmed_text = article_text[:7000]
+                compiled_packet = {
+                    "timestamp": datetime.now().strftime("%H:%M · %d %b %Y"),
+                    "snippet": target_evaluation_text[:90],
+                    "metrics": parsed_metrics,
+                    "related": live_news_references
+                }
+                st.session_state.active_result = compiled_packet
+                st.session_state.history.append(compiled_packet)
+                st.rerun()
+            except Exception as system_fault:
+                st.error(f"System Exception Encountered: {system_fault}")
 
-            with st.spinner("AI is analyzing the article..."):
+# Render Metric Analytics Breakdowns
+res_packet = st.session_state.active_result
+if res_packet:
+    metrics = res_packet["metrics"]
+    verdict_level = metrics.get("verdict", "Questionable")
 
-                analysis = get_analysis(trimmed_text)
+    st.markdown(f"""
+    <div class="verdict-banner v-{verdict_level}">
+        <h3 style="margin:0; font-weight:600;">System Assessment Status: {verdict_level}</h3>
+        <p style="margin:10px 0 0; line-height:1.6; font-size:1.05rem;"><b>Headline Context Analysis:</b> {metrics.get('headline_status', 'N/A')}</p>
+    </div>
+    """, unsafe_allow_html=True)
 
-            authenticity = extract_score(
-                analysis,
-                "Authenticity Score"
-            )
+    col_m1, col_m2, col_m3 = st.columns(3)
+    with col_m1:
+        score = metrics.get("authenticity_score", 0)
+        c = "var(--green)" if score > 70 else ("var(--yellow)" if score >
+                                               40 else "var(--red)")
+        st.markdown(
+            f'<div class="metric-card"><div class="metric-value" style="color:{c};">{score}</div><small style="color:var(--muted); font-weight:500;">AUTHENTICITY INDEX</small></div>', unsafe_allow_html=True)
+    with col_m2:
+        bias = metrics.get("bias_score", 0)
+        c = "var(--green)" if bias < 30 else ("var(--yellow)" if bias <
+                                              60 else "var(--red)")
+        st.markdown(
+            f'<div class="metric-card"><div class="metric-value" style="color:{c};">{bias}</div><small style="color:var(--muted); font-weight:500;">BIAS SCORE VARIATION</small></div>', unsafe_allow_html=True)
+    with col_m3:
+        st.markdown(
+            f'<div class="metric-card"><div class="metric-value" style="color:var(--accent); font-size:1.5rem; padding-top:6px;">{metrics.get("category", "General")}</div><small style="color:var(--muted); font-weight:500;">TOPIC CATEGORY</small></div>', unsafe_allow_html=True)
 
-            bias = extract_score(
-                analysis,
-                "Bias Score"
-            )
+    col_out_l, col_out_r = st.columns(2)
+    with col_out_l:
+        st.markdown(
+            '<div class="input-card" style="margin-top:20px;"><h4>📋 Structural Fact-Check Details</h4>', unsafe_allow_html=True)
+        for insight in metrics.get("key_findings", []):
+            st.write(f"• {insight}")
+        st.markdown('</div>', unsafe_allow_html=True)
+    with col_out_r:
+        st.markdown(
+            '<div class="input-card" style="margin-top:20px;"><h4>🚩 Critical Flaws & Red Flags</h4>', unsafe_allow_html=True)
+        flags = metrics.get("red_flags", [])
+        if flags:
+            for flag in flags:
+                st.write(f"🔴 {flag}")
+        else:
+            st.write(
+                "🟢 No deceptive reporting patterns or contextual fallacies detected.")
+        st.markdown('</div>', unsafe_allow_html=True)
 
-            confidence = extract_score(
-                analysis,
-                "Confidence Score"
-            )
-
-            category = extract_value(
-                analysis,
-                "Category"
-            )
-
-            verdict = extract_value(
-                analysis,
-                "Verdict"
-            )
-
-            # =========================================================
-            # VERDICT
-            # =========================================================
-
-            st.markdown(f'''
-            <div class="verdict-card">
-                <h2>🧾 Final Verdict</h2>
-                <h3>{verdict}</h3>
-                <div class="badge">{category}</div>
+    st.markdown('<div class="input-card"><h3>🌐 Live Web References & Source Reports</h3>',
+                unsafe_allow_html=True)
+    if res_packet.get("related"):
+        for story in res_packet["related"]:
+            st.markdown(f"""
+            <div style="padding:15px; background:rgba(255,255,255,0.01); border-radius:8px; margin-bottom:12px; border-left:3px solid var(--accent);">
+                <a href="{story.get('url', '#')}" target="_blank" style="color:var(--accent); font-weight:600; text-decoration:none; font-size:1rem;">{story.get('title', '')}</a><br>
+                <small style="color:var(--muted);">{story.get('source', '')}</small>
+                <p style="margin:6px 0 0; font-size:0.9rem; color:#cbd5e1;">{story.get('body', '')}</p>
             </div>
-            ''', unsafe_allow_html=True)
-
-            # =========================================================
-            # METRICS
-            # =========================================================
-
-            col1, col2, col3 = st.columns(3)
-
-            with col1:
-
-                st.markdown(f'''
-                <div class="metric-card">
-                    <div class="metric-title">
-                    Authenticity
-                    </div>
-                    <div class="metric-value">
-                    {authenticity}
-                    </div>
-                </div>
-                ''', unsafe_allow_html=True)
-
-            with col2:
-
-                st.markdown(f'''
-                <div class="metric-card">
-                    <div class="metric-title">
-                    Bias
-                    </div>
-                    <div class="metric-value">
-                    {bias}
-                    </div>
-                </div>
-                ''', unsafe_allow_html=True)
-
-            with col3:
-
-                st.markdown(f'''
-                <div class="metric-card">
-                    <div class="metric-title">
-                    Confidence
-                    </div>
-                    <div class="metric-value">
-                    {confidence}
-                    </div>
-                </div>
-                ''', unsafe_allow_html=True)
-
-            st.markdown("<br>", unsafe_allow_html=True)
-
-            # =========================================================
-            # ANALYSIS
-            # =========================================================
-
-            st.markdown(
-                '<div class="glass-card">',
-                unsafe_allow_html=True
-            )
-
-            st.markdown("## 🧠 Detailed AI Analysis")
-
-            st.markdown(analysis)
-
-            st.markdown(
-                '</div>',
-                unsafe_allow_html=True
-            )
-
-        except Exception:
-
-            st.error(
-                "API limit reached. Please wait a few seconds and try again."
-            )
+            """, unsafe_allow_html=True)
+    else:
+        st.info(
+            "No mainstream open web cross-references found for this statement right now.")
+    st.markdown('</div>', unsafe_allow_html=True)
