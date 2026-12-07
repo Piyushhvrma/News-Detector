@@ -1,27 +1,18 @@
-import streamlit as st
-import os
-import json
-import re
+import logging
+import uuid
+from dataclasses import asdict
 from datetime import datetime
-from dotenv import load_dotenv
 
-# Official Native SDK Import
-from groq import Groq
+import streamlit as st
 
-try:
-    from newspaper import Article
-    NEWSPAPER_AVAILABLE = True
-except ImportError:
-    NEWSPAPER_AVAILABLE = False
+from core.config import EXTRACTION_CACHE_TTL_SECONDS, get_settings
+from core.extraction import ExtractionError, extract_article, normalize_url
+from core.llm import AnalysisError, analyze_content
+from core.render import esc, safe_url
+from core.search import SearchError, search_news
+from core.validation import InvalidAnalysisError, normalize_analysis
 
-try:
-    from duckduckgo_search import DDGS
-    DDG_AVAILABLE = True
-except ImportError:
-    DDG_AVAILABLE = False
-
-load_dotenv()
-GROQ_API_TOKEN = os.getenv("GROQ_API_KEY", "")
+logger = logging.getLogger("news_detector.app")
 
 st.set_page_config(
     page_title="Detect Fake News Engine",
@@ -130,132 +121,149 @@ selected_topic_category = st.selectbox("📂 Filter by Category Scope", [
                                        "All-Detect", "Sports", "Politics", "Technology", "Science", "Business & Economy", "World News"])
 
 
-def run_groq_sdk_inference(text_content, category_scope):
-    if not GROQ_API_TOKEN:
-        raise ValueError(
-            "The GROQ_API_KEY environment variable is missing from your secure .env configuration file.")
-
-    client = Groq(api_key=GROQ_API_TOKEN)
-
-    prompt = f"""Analyze the provided news content under the category context: '{category_scope}'.
-    Return a structural JSON string containing these parameters exactly. Do not wrap output inside markdown blocks.
-
-    JSON Format Schema:
-    {{
-      "category": "Topic Category Name",
-      "authenticity_score": 80,
-      "bias_score": 20,
-      "verdict": "Credible" or "Questionable" or "Fake",
-      "headline_status": "Provide an in-depth breakdown explaining why this headline claim is wrong, accurate, or deceptive.",
-      "key_findings": ["Analytical insight item 1", "Analytical insight item 2"],
-      "red_flags": ["Anomaly flag 1"]
-    }}"""
-
-    completion = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": text_content[:5000]}
-        ],
-        temperature=0.1
-    )
-    return completion.choices[0].message.content
+RELATED_RESULTS = 3
 
 
-def fetch_live_duck_cross_references(search_query):
-    if not DDG_AVAILABLE:
-        return []
+@st.cache_data(ttl=EXTRACTION_CACHE_TTL_SECONDS, max_entries=128, show_spinner=False)
+def extract_article_cached(url: str) -> dict:
+    """Successful extractions are cached per normalized URL. Failures raise
+    ExtractionError, which Streamlit does not cache, so a retry fetches again."""
+    return asdict(extract_article(url))
+
+
+def fetch_related_coverage(query: str) -> tuple[list, str]:
+    """Return (stories, status). status: ok | failed | unavailable."""
     try:
-        with DDGS() as ddgs:
-            return [story for story in ddgs.news(search_query, max_results=3)]
-    except:
-        return []
+        return search_news(query, max_results=RELATED_RESULTS), "ok"
+    except SearchError as exc:
+        return [], ("unavailable" if exc.kind == "unavailable" else "failed")
 
 
-# Router Node Handler Logic
-target_evaluation_text = ""
-if pasted_url and pasted_url.strip().startswith("http"):
-    with st.spinner("Scraping webpage text structures..."):
-        if NEWSPAPER_AVAILABLE:
-            try:
-                article = Article(pasted_url.strip())
-                article.download()
-                article.parse()
-                if len(article.text) > 30:
-                    target_evaluation_text = article.text
-            except:
-                pass
-        if not target_evaluation_text:
-            try:
-                import requests
-                r = requests.get(pasted_url.strip(), timeout=8, headers={
-                                 "User-Agent": "Mozilla/5.0"})
-                text_block = re.sub(r"<[^>]+>", " ", r.text)
-                target_evaluation_text = re.sub(
-                    r"\s+", " ", text_block).strip()[:4000]
-            except:
-                pass
-else:
-    target_evaluation_text = pasted_text
+def build_search_query(article_title: str, text: str) -> str:
+    return " ".join((article_title or text[:80]).split())
+
+
+def resolve_input(text_value: str, url_value: str):
+    """Return (analysis_text, article_title, source_url), or None after showing an error.
+
+    A filled-in link takes precedence over pasted text (as the hint text says).
+    The link is only fetched here, i.e. when the user clicks Analyze.
+    """
+    url_value = (url_value or "").strip()
+    if url_value:
+        try:
+            url = normalize_url(url_value)
+            with st.spinner("Reading the article from the link..."):
+                article = extract_article_cached(url)
+        except ExtractionError as exc:
+            st.error(f"Couldn't read that link: {exc.user_message}")
+            return None
+        return article["text"], article["title"], article["final_url"]
+    if (text_value or "").strip():
+        return text_value.strip(), "", None
+    st.error("Input Error: Please paste text context or enter an online link to parse.")
+    return None
+
+
+settings = get_settings()
 
 st.markdown("<br>", unsafe_allow_html=True)
 if st.button("Analyze Content Credibility"):
-    if not target_evaluation_text.strip():
-        st.error(
-            "Input Error: Please paste text context or enter an online link to parse.")
+    resolved = None
+    if not settings.has_api_key:
+        # Checked before any fetch so a missing key never costs a scrape.
+        st.error("The AI service is not configured: GROQ_API_KEY is missing. Add it to "
+                 "your .env file or Streamlit secrets.")
     else:
+        resolved = resolve_input(pasted_text, pasted_url)
+
+    if resolved:
+        analysis_text, article_title, source_url = resolved
+        metrics = None
+        related, related_status = [], "not_searched"
         with st.spinner("Evaluating data metrics against current open global indexes..."):
             try:
-                raw_json_output = run_groq_sdk_inference(
-                    target_evaluation_text, selected_topic_category)
-                parsed_metrics = json.loads(raw_json_output)
+                metrics = analyze_content(
+                    analysis_text, selected_topic_category, settings=settings)
+            except AnalysisError as exc:
+                st.error(exc.user_message)
+            except Exception:
+                logger.exception("Unexpected error during analysis")
+                st.error("Something went wrong while analyzing this content. Please try again.")
 
-                slug_query = target_evaluation_text[:80].replace("\n", " ")
-                live_news_references = fetch_live_duck_cross_references(
-                    slug_query)
+            if metrics:
+                related, related_status = fetch_related_coverage(
+                    build_search_query(article_title, analysis_text))
 
-                compiled_packet = {
-                    "timestamp": datetime.now().strftime("%H:%M · %d %b %Y"),
-                    "snippet": target_evaluation_text[:90],
-                    "metrics": parsed_metrics,
-                    "related": live_news_references
-                }
-                st.session_state.active_result = compiled_packet
-                st.session_state.history.append(compiled_packet)
-                st.rerun()
-            except Exception as system_fault:
-                st.error(f"System Exception Encountered: {system_fault}")
+        if metrics:
+            compiled_packet = {
+                "id": uuid.uuid4().hex,
+                "timestamp": datetime.now().strftime("%H:%M · %d %b %Y"),
+                "snippet": (article_title or analysis_text)[:90],
+                "metrics": metrics,
+                "related": related,
+                "related_status": related_status,
+                "source_url": source_url,
+                "input_chars": len(analysis_text),
+                "analyzed_chars": min(len(analysis_text), settings.max_input_chars),
+            }
+            st.session_state.active_result = compiled_packet
+            st.session_state.history.append(compiled_packet)
+            st.rerun()
 
 # Render Metric Analytics Breakdowns
 res_packet = st.session_state.active_result
+metrics = None
 if res_packet:
-    metrics = res_packet["metrics"]
-    verdict_level = metrics.get("verdict", "Questionable")
+    try:
+        # Re-validated at render time so older or malformed packets can never crash the page.
+        metrics = normalize_analysis(res_packet.get("metrics"))
+    except (InvalidAnalysisError, AttributeError):
+        st.session_state.active_result = None
+        st.warning("The previous result could not be displayed. Please run the analysis again.")
+
+
+def score_markup(value, color):
+    if value is None:
+        return '<div class="metric-value" style="color:var(--muted);">N/A</div>'
+    return f'<div class="metric-value" style="color:{color};">{value}</div>'
+
+
+if metrics:
+    verdict_level = metrics["verdict"]
 
     st.markdown(f"""
     <div class="verdict-banner v-{verdict_level}">
-        <h3 style="margin:0; font-weight:600;">System Assessment Status: {verdict_level}</h3>
-        <p style="margin:10px 0 0; line-height:1.6; font-size:1.05rem;"><b>Headline Context Analysis:</b> {metrics.get('headline_status', 'N/A')}</p>
+        <h3 style="margin:0; font-weight:600;">System Assessment Status: {esc(verdict_level)}</h3>
+        <p style="margin:10px 0 0; line-height:1.6; font-size:1.05rem;"><b>Headline Context Analysis:</b> {esc(metrics['headline_status'] or 'No explanation was provided.')}</p>
     </div>
     """, unsafe_allow_html=True)
 
+    if metrics["validation_notes"]:
+        st.caption("⚠️ Parts of the AI response were missing or malformed and were "
+                   "replaced with safe defaults: " + " ".join(metrics["validation_notes"]))
+    analyzed_chars = res_packet.get("analyzed_chars")
+    input_chars = res_packet.get("input_chars")
+    if isinstance(analyzed_chars, int) and isinstance(input_chars, int) and input_chars > analyzed_chars:
+        st.caption(f"Only the first {analyzed_chars:,} of {input_chars:,} characters "
+                   "were analyzed.")
+
     col_m1, col_m2, col_m3 = st.columns(3)
     with col_m1:
-        score = metrics.get("authenticity_score", 0)
-        c = "var(--green)" if score > 70 else ("var(--yellow)" if score >
-                                               40 else "var(--red)")
+        score = metrics["authenticity_score"]
+        c = "var(--green)" if (score or 0) > 70 else (
+            "var(--yellow)" if (score or 0) > 40 else "var(--red)")
         st.markdown(
-            f'<div class="metric-card"><div class="metric-value" style="color:{c};">{score}</div><small style="color:var(--muted); font-weight:500;">AUTHENTICITY INDEX</small></div>', unsafe_allow_html=True)
+            f'<div class="metric-card">{score_markup(score, c)}<small style="color:var(--muted); font-weight:500;">AUTHENTICITY INDEX</small></div>', unsafe_allow_html=True)
     with col_m2:
-        bias = metrics.get("bias_score", 0)
-        c = "var(--green)" if bias < 30 else ("var(--yellow)" if bias <
-                                              60 else "var(--red)")
+        bias = metrics["bias_score"]
+        c = "var(--green)" if (bias or 0) < 30 else (
+            "var(--yellow)" if (bias or 0) < 60 else "var(--red)")
         st.markdown(
-            f'<div class="metric-card"><div class="metric-value" style="color:{c};">{bias}</div><small style="color:var(--muted); font-weight:500;">BIAS SCORE VARIATION</small></div>', unsafe_allow_html=True)
+            f'<div class="metric-card">{score_markup(bias, c)}<small style="color:var(--muted); font-weight:500;">BIAS SCORE VARIATION</small></div>', unsafe_allow_html=True)
     with col_m3:
         st.markdown(
-            f'<div class="metric-card"><div class="metric-value" style="color:var(--accent); font-size:1.5rem; padding-top:6px;">{metrics.get("category", "General")}</div><small style="color:var(--muted); font-weight:500;">TOPIC CATEGORY</small></div>', unsafe_allow_html=True)
+            f'<div class="metric-card"><div class="metric-value" style="color:var(--accent); font-size:1.5rem; padding-top:6px;">{esc(metrics["category"])}</div><small style="color:var(--muted); font-weight:500;">TOPIC CATEGORY</small></div>', unsafe_allow_html=True)
 
     col_out_l, col_out_r = st.columns(2)
     with col_out_l:
@@ -278,15 +286,29 @@ if res_packet:
 
     st.markdown('<div class="input-card"><h3>🌐 Live Web References & Source Reports</h3>',
                 unsafe_allow_html=True)
-    if res_packet.get("related"):
-        for story in res_packet["related"]:
+    related_stories = [s for s in (res_packet.get("related") or []) if isinstance(s, dict)]
+    related_status = res_packet.get("related_status", "ok")
+    if related_stories:
+        for story in related_stories:
+            href = safe_url(story.get("url"))
+            title_html = esc(story.get("title") or story.get("url") or "Untitled story")
+            link_style = "color:var(--accent); font-weight:600; text-decoration:none; font-size:1rem;"
+            headline = (f'<a href="{href}" target="_blank" rel="noopener noreferrer" style="{link_style}">{title_html}</a>'
+                        if href else f'<span style="{link_style}">{title_html}</span>')
             st.markdown(f"""
             <div style="padding:15px; background:rgba(255,255,255,0.01); border-radius:8px; margin-bottom:12px; border-left:3px solid var(--accent);">
-                <a href="{story.get('url', '#')}" target="_blank" style="color:var(--accent); font-weight:600; text-decoration:none; font-size:1rem;">{story.get('title', '')}</a><br>
-                <small style="color:var(--muted);">{story.get('source', '')}</small>
-                <p style="margin:6px 0 0; font-size:0.9rem; color:#cbd5e1;">{story.get('body', '')}</p>
+                {headline}<br>
+                <small style="color:var(--muted);">{esc(story.get('source'))}</small>
+                <p style="margin:6px 0 0; font-size:0.9rem; color:#cbd5e1;">{esc(story.get('body'))}</p>
             </div>
             """, unsafe_allow_html=True)
+    elif related_status == "failed":
+        st.info("Related coverage couldn't be loaded right now because the news search "
+                "service didn't respond. The analysis above is unaffected.")
+    elif related_status == "unavailable":
+        st.info("Related coverage isn't available because news search is not installed.")
+    elif related_status == "not_searched":
+        st.info("Related coverage was not searched for this item.")
     else:
         st.info(
             "No mainstream open web cross-references found for this statement right now.")

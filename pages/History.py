@@ -1,5 +1,8 @@
 import streamlit as st
 
+from core.render import esc
+from core.validation import InvalidAnalysisError, normalize_analysis
+
 st.set_page_config(page_title="TruthLens · Logs", page_icon="🕒",
                    layout="wide", initial_sidebar_state="collapsed")
 
@@ -25,23 +28,33 @@ st.markdown("""
 st.markdown('<h2 style="font-family:\'Syne\'; margin-bottom:20px;">Session History Logs</h2>',
             unsafe_allow_html=True)
 
-if not st.session_state.get("history"):
+history = st.session_state.get("history") or []
+if not history:
     st.info("No query evaluation metrics recorded in the data cache stream yet during this dashboard session.")
 else:
-    for idx, item in enumerate(reversed(st.session_state.history)):
-        metrics = item["metrics"]
-        actual_id = len(st.session_state.history) - 1 - idx
+    for idx, item in enumerate(reversed(history)):
+        actual_id = len(history) - 1 - idx
+        if not isinstance(item, dict):
+            continue
+        try:
+            metrics = normalize_analysis(item.get("metrics"))
+        except InvalidAnalysisError:
+            metrics = None
 
+        verdict = metrics["verdict"] if metrics else "Unreadable entry"
         st.markdown(f"""
         <div class="log-card">
             <div style="display:flex; justify-content:space-between; width:100%;">
-                <span style="color:#9ca3af; font-size:0.82rem;">🕒 Timestamp Log: {item.get('timestamp', '')}</span>
-                <span style="font-weight:700; color:var(--accent);">{metrics.get('verdict', '')}</span>
+                <span style="color:#9ca3af; font-size:0.82rem;">🕒 Timestamp Log: {esc(item.get('timestamp', ''))}</span>
+                <span style="font-weight:700; color:var(--accent);">{esc(verdict)}</span>
             </div>
-            <h5 style="margin:10px 0 5px; font-family:'Syne';">Query Fragment Snippet: "{item.get('snippet', '')}..."</h5>
+            <h5 style="margin:10px 0 5px; font-family:'Syne';">Query Fragment Snippet: "{esc(item.get('snippet', ''))}..."</h5>
         </div>
         """, unsafe_allow_html=True)
-        if st.button("🔄 Restore Analysis Cache into Viewport Workspace", key=f"restore_{actual_id}"):
+        if metrics is None:
+            continue
+        restore_key = f"restore_{item.get('id') or actual_id}"
+        if st.button("🔄 Restore Analysis Cache into Viewport Workspace", key=restore_key):
             st.session_state.active_result = item
             st.success(
                 "Target entry metrics loaded! Go back to the 'Core Verification Gate' to check information metrics.")

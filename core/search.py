@@ -1,0 +1,87 @@
+"""DuckDuckGo news search shared by the main page and Latest News."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from typing import Any, Iterable
+
+try:
+    from duckduckgo_search import DDGS
+
+    DDG_AVAILABLE = True
+except ImportError:  # pragma: no cover - depends on the environment
+    DDGS = None  # type: ignore[assignment]
+    DDG_AVAILABLE = False
+
+logger = logging.getLogger("news_detector.search")
+
+SEARCH_TIMEOUT_SECONDS = 10
+_FIELDS = ("title", "body", "url", "source", "date")
+
+
+class SearchError(Exception):
+    """A news search failed. ``user_message`` is UI-safe."""
+
+    def __init__(self, user_message: str, *, kind: str = "unknown") -> None:
+        super().__init__(user_message)
+        self.user_message = user_message
+        self.kind = kind
+
+
+def article_id(item: dict) -> str:
+    """Stable identity for a story: its URL, or title+body when there is no URL."""
+    basis = (item.get("url") or "").strip() or (
+        f"{item.get('title', '')}\n{item.get('body', '')}"
+    )
+    return hashlib.sha1(basis.encode("utf-8", "ignore")).hexdigest()[:16]
+
+
+def normalize_results(raw_items: Iterable[Any]) -> list[dict]:
+    """Keep well-formed stories, coerce fields to str, and drop duplicates."""
+    results: list[dict] = []
+    seen: set[str] = set()
+    for raw in raw_items or []:
+        if not isinstance(raw, dict):
+            continue
+        item = {name: str(raw.get(name) or "").strip() for name in _FIELDS}
+        if not item["title"] and not item["url"]:
+            continue
+        item["id"] = article_id(item)
+        if item["id"] in seen:
+            continue
+        seen.add(item["id"])
+        results.append(item)
+    return results
+
+
+def search_news(query: str, max_results: int = 6) -> list[dict]:
+    """Search recent news. Raises SearchError with a UI-safe message."""
+    if not DDG_AVAILABLE:
+        raise SearchError(
+            "News search is unavailable because the 'duckduckgo-search' package is "
+            "not installed.",
+            kind="unavailable",
+        )
+    query = " ".join((query or "").split())
+    if not query:
+        raise SearchError("Please enter a topic to search for.", kind="empty_query")
+
+    try:
+        with DDGS(timeout=SEARCH_TIMEOUT_SECONDS) as ddgs:
+            raw = ddgs.news(query, max_results=max_results) or []
+    except Exception as exc:
+        name = type(exc).__name__
+        logger.warning("News search failed: %s", name)
+        if "ratelimit" in name.lower():
+            raise SearchError(
+                "The news search service is limiting requests right now. Please wait a "
+                "minute and try again.",
+                kind="rate_limit",
+            ) from exc
+        if "timeout" in name.lower():
+            raise SearchError("The news search took too long. Please try again.",
+                              kind="timeout") from exc
+        raise SearchError("The news search service did not respond. Please try again.",
+                          kind="failed") from exc
+    return normalize_results(raw)

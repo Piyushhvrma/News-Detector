@@ -1,14 +1,12 @@
-import streamlit as st
-import json
-import os
+import uuid
 from datetime import datetime
-from groq import Groq
 
-try:
-    from duckduckgo_search import DDGS
-    DDG_AVAILABLE = True
-except ImportError:
-    DDG_AVAILABLE = False
+import streamlit as st
+
+from core.config import get_settings
+from core.llm import AnalysisError, analyze_content
+from core.render import esc, safe_url
+from core.search import DDG_AVAILABLE, SearchError, search_news
 
 st.set_page_config(page_title="Latest Streaming News", page_icon="📰",
                    layout="wide", initial_sidebar_state="expanded")
@@ -19,84 +17,130 @@ st.markdown("""
 :root { --bg: #090d16; --card: #0f172a; --accent: #00f2fe; --text: #f8fafc; --muted: #64748b; }
 html, body, [class*="css"] { font-family: 'Inter', sans-serif; background-color: var(--bg) !important; color: var(--text); }
 .glass-panel { background: var(--card); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 22px; margin-bottom: 15px; }
-.stButton > button { background: var(--text) !important; color:var(--bg) !important; font-weight:600 !important; border:none !important; border-radius:8px !important; height:38px;}
-.stButton > button:hover { background: var(--accent) !important; }
+.stButton > button, .stFormSubmitButton > button { background: var(--text) !important; color:var(--bg) !important; font-weight:600 !important; border:none !important; border-radius:8px !important; height:38px;}
+.stButton > button:hover, .stFormSubmitButton > button:hover { background: var(--accent) !important; }
 </style>
 """, unsafe_allow_html=True)
+
+DEFAULT_TOPIC = "IPL Cricket News"
+MAX_STORIES = 6
 
 if "history" not in st.session_state:
     st.session_state.history = []
 if "active_result" not in st.session_state:
     st.session_state.active_result = None
+if "latest_news" not in st.session_state:
+    # Search results live here so reruns (e.g. clicking Verify) never search again.
+    st.session_state.latest_news = {
+        "query": DEFAULT_TOPIC,
+        "results": [],
+        "error": None,
+        "searched": False,
+        "verifications": {},  # article id -> {"ok": bool, "message": str}
+    }
+feed = st.session_state.latest_news
 
-GROQ_API_TOKEN = os.getenv("GROQ_API_KEY", "")
+settings = get_settings()
 
 st.markdown('<h2 style="font-weight:700; color:var(--text); letter-spacing:-0.02em;">Latest Streaming News</h2>', unsafe_allow_html=True)
 st.markdown('<p style="color:var(--muted); margin-bottom:25px;">Track live stream channels. Choose any statement or segment to pass directly to accuracy calculation cycles.</p>', unsafe_allow_html=True)
 
+
+def run_search(query: str) -> None:
+    query = " ".join((query or "").split())
+    with st.spinner("Querying active streams..."):
+        try:
+            results = search_news(query, max_results=MAX_STORIES)
+            error = None
+        except SearchError as exc:
+            results, error = [], exc.user_message
+    feed.update(query=query, results=results, error=error, searched=True, verifications={})
+
+
+def verify_story(item: dict) -> None:
+    if not settings.has_api_key:
+        feed["verifications"][item["id"]] = {
+            "ok": False,
+            "message": "The AI service is not configured: GROQ_API_KEY is missing. Add it "
+                       "to your .env file or Streamlit secrets.",
+        }
+        return
+    with st.spinner("Analyzing this story..."):
+        try:
+            metrics = analyze_content(
+                f"Title: {item.get('title', '')}\nBody: {item.get('body', '')}",
+                settings=settings,
+            )
+        except AnalysisError as exc:
+            feed["verifications"][item["id"]] = {"ok": False, "message": exc.user_message}
+            return
+        except Exception:
+            feed["verifications"][item["id"]] = {
+                "ok": False,
+                "message": "Something went wrong while analyzing this story. Please try again.",
+            }
+            return
+    record = {
+        "id": uuid.uuid4().hex,
+        "article_id": item["id"],
+        "timestamp": datetime.now().strftime("%H:%M · %d %b %Y"),
+        "snippet": item.get("title", "")[:80],
+        "metrics": metrics,
+        "related": [],
+        "related_status": "not_searched",
+        "source_url": item.get("url") or None,
+    }
+    st.session_state.history.append(record)
+    st.session_state.active_result = record
+    feed["verifications"][item["id"]] = {
+        "ok": True,
+        "message": "Verification packet initialized! View the breakdown metrics in the "
+                   "primary workspace tab.",
+    }
+
+
 if not DDG_AVAILABLE:
     st.error("Dependency Error: Run 'pip install duckduckgo-search' to enable feeds.")
 else:
-    stream_topic = st.text_input(
-        "🎯 Filter Stream Feed by Topic Keyword", value="IPL Cricket News")
+    with st.form("latest_news_search"):
+        stream_topic = st.text_input(
+            "🎯 Filter Stream Feed by Topic Keyword", value=feed["query"])
+        search_requested = st.form_submit_button("Search News")
 
-    with st.spinner("Querying active streams..."):
-        try:
-            with DDGS() as ddgs:
-                cards = [c for c in ddgs.news(stream_topic, max_results=6)]
-        except:
-            cards = []
+    if search_requested:
+        if stream_topic.strip():
+            run_search(stream_topic)
+        else:
+            st.warning("Please enter a topic to search for.")
+    elif not feed["searched"]:
+        # One initial search per session keeps the feed populated on first visit,
+        # as before; after that the page only searches when asked.
+        run_search(feed["query"])
 
-    if cards:
-        for idx, item in enumerate(cards):
-            st.markdown(f"""
-            <div class="glass-panel">
-                <span style="background:rgba(0,242,254,0.08); color:#00f2fe; padding:4px 10px; border-radius:6px; font-size:0.75rem; font-weight:600;">{item.get('source', 'Feed Wire')}</span>
-                <h4 style="margin:10px 0 6px; font-weight:600;">{item.get('title', '')}</h4>
-                <p style="font-size:0.92rem; color:#cbd5e1; margin-bottom:15px;">{item.get('body', '')}</p>
-            </div>
-            """, unsafe_allow_html=True)
+    if feed["error"]:
+        st.error(feed["error"])
+    elif feed["searched"] and not feed["results"]:
+        st.info(f"No news stories found for “{feed['query']}”. Try a broader topic.")
 
-            if st.button("Intercept & Verify Context Parameters", key=f"stream_{idx}"):
-                if not GROQ_API_TOKEN:
-                    st.error(
-                        "Secret API token configuration missing inside environment variables.")
-                else:
-                    try:
-                        client = Groq(api_key=GROQ_API_TOKEN)
-                        prompt = """Analyze the content and return a raw JSON structure object string. Do not use markdown wraps.
-                        {
-                          "category": "Detected Topic",
-                          "authenticity_score": 60,
-                          "bias_score": 40,
-                          "verdict": "Questionable",
-                          "headline_status": "Provide a detailed statement explaining why this heading is accurate or wrong.",
-                          "key_findings": ["Insight factor"],
-                          "red_flags": []
-                        }"""
+    for item in feed["results"]:
+        href = safe_url(item.get("url"))
+        link = (f'<p style="margin:0;"><a href="{href}" target="_blank" rel="noopener noreferrer" '
+                f'style="color:var(--accent); font-size:0.85rem;">Read the original story ↗</a></p>'
+                if href else "")
+        st.markdown(f"""
+        <div class="glass-panel">
+            <span style="background:rgba(0,242,254,0.08); color:#00f2fe; padding:4px 10px; border-radius:6px; font-size:0.75rem; font-weight:600;">{esc(item.get('source') or 'Feed Wire')}</span>
+            <h4 style="margin:10px 0 6px; font-weight:600;">{esc(item.get('title'))}</h4>
+            <p style="font-size:0.92rem; color:#cbd5e1; margin-bottom:15px;">{esc(item.get('body'))}</p>
+            {link}
+        </div>
+        """, unsafe_allow_html=True)
 
-                        completion = client.chat.completions.create(
-                            model="llama-3.3-70b-versatile",
-                            response_format={"type": "json_object"},
-                            messages=[
-                                {"role": "system", "content": prompt},
-                                {"role": "user",
-                                    "content": f"Title: {item.get('title', '')}\nBody: {item.get('body', '')}"}
-                            ],
-                            temperature=0.1
-                        )
+        # Keyed by the article's URL-based id, and resolved against the stored results,
+        # so a click always verifies exactly this story.
+        if st.button("Intercept & Verify Context Parameters", key=f"verify_{item['id']}"):
+            verify_story(item)
 
-                        parsed = json.loads(
-                            completion.choices[0].message.content)
-                        record = {
-                            "timestamp": datetime.now().strftime("%H:%M · %d %b %Y"),
-                            "snippet": item.get('title', '')[:80],
-                            "metrics": parsed,
-                            "related": []
-                        }
-                        st.session_state.history.append(record)
-                        st.session_state.active_result = record
-                        st.success(
-                            "Verification packet initialized! View the breakdown metrics in the primary workspace tab.")
-                    except Exception as e:
-                        st.error(f"Execution Error: {e}")
+        outcome = feed["verifications"].get(item["id"])
+        if outcome:
+            (st.success if outcome["ok"] else st.error)(outcome["message"])
