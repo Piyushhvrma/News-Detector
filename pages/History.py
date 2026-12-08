@@ -1,38 +1,61 @@
 import streamlit as st
 
-from core.render import esc, hide_error_details
+from core import ui
+from core.render import hide_error_details
+from core.session import MAX_HISTORY_ENTRIES
 from core.validation import InvalidAnalysisError, normalize_analysis
 
-st.set_page_config(page_title="TruthLens · Logs", page_icon="🕒",
+st.set_page_config(page_title=f"History · {ui.APP_NAME}", page_icon=ui.PAGE_ICON,
                    layout="wide", initial_sidebar_state="collapsed")
 hide_error_details()
 
-st.markdown("""
-<style>
-:root { --bg: #030712; --card: #111827; --accent: #00f2fe; --text: #f3f4f6; --muted: #9ca3af; }
-html, body, [class*="css"] { font-family: 'Plus Jakarta Sans', sans-serif; background-color: var(--bg) !important; color: var(--text); }
-.nav-bar { display: flex; justify-content: center; gap: 20px; margin-bottom: 30px; padding: 10px; background: #0b0f19; border-radius: 12px; border: 1px solid rgba(255,255,255,0.05); }
-.nav-item { padding: 8px 20px; border-radius: 8px; color: var(--muted); text-decoration: none; font-weight: 600; font-size: 0.95rem; }
-.nav-active { background: linear-gradient(90deg, #4facfe, #00f2fe); color: #030712 !important; }
-.log-card { background: #111827; border: 1px solid rgba(255,255,255,0.04); border-radius: 12px; padding: 16px; margin-bottom: 12px; }
-.stButton > button { background: rgba(0,242,254,0.1) !important; color:#00f2fe !important; border:1px solid rgba(0,242,254,0.3) !important; border-radius:8px !important; height:36px;}
-</style>
-""", unsafe_allow_html=True)
+ui.page_setup(ui.HISTORY_PAGE)
+ui.hero(
+    "History",
+    "Your analyses in this session",
+    "Results stay in this browser tab only. They are not stored on a server and are "
+    f"cleared when you reload or close the page. The latest {MAX_HISTORY_ENTRIES} "
+    "are kept.",
+)
 
-st.markdown("""
-<div class="nav-bar">
-    <span class="nav-item">🔍 Core Verification Gate</span>
-    <span class="nav-item nav-active">🕒 Historical Evaluation Index Logs</span>
-</div>
-""", unsafe_allow_html=True)
 
-st.markdown('<h2 style="font-family:\'Syne\'; margin-bottom:20px;">Session History Logs</h2>',
-            unsafe_allow_html=True)
+def restore(item: dict) -> None:
+    st.session_state.active_result = item
+    if not ui.switch_page(ui.ANALYZE_PAGE):
+        st.success("Restored. Open the Analyze page to see this result.")
+
+
+def entry_markup(item: dict, metrics) -> str:
+    verdict = metrics["verdict"] if metrics else "Unreadable entry"
+    parts = [ui.badge(verdict)]
+    if metrics:
+        score = ui.score_value(metrics.get("authenticity_score"))
+        if score is not None:
+            parts.append(f'<span class="nl-meta">Authenticity {score}/100</span>')
+    if item.get("timestamp"):
+        parts.append(f'<span class="nl-meta">{ui.text(item.get("timestamp"))}</span>')
+    source = ui.host(item.get("source_url"))
+    parts.append(f'<span class="nl-chip">{source or "Pasted text"}</span>')
+    snippet = ui.text(item.get("snippet") or "Untitled analysis", max_len=140)
+    return (f'<div class="nl-entry"><p class="nl-row">{"".join(parts)}</p>'
+            f'<p class="nl-snippet">{snippet}</p></div>')
+
 
 history = st.session_state.get("history") or []
 if not history:
-    st.info("No query evaluation metrics recorded in the data cache stream yet during this dashboard session.")
+    ui.empty_state("No analyses yet",
+                   "Results you analyze in this session will appear here, newest first.")
+    col_a, col_b = st.columns(2)
+    with col_a:
+        ui.page_link(ui.ANALYZE_PAGE, "Analyze a story →")
+    with col_b:
+        ui.page_link(ui.LATEST_PAGE, "Browse latest news →")
 else:
+    count = len(history)
+    ui.section_heading(
+        "Archive",
+        ui.text(f"{count} {'analysis' if count == 1 else 'analyses'} · newest first"),
+        flush=True)
     for idx, item in enumerate(reversed(history)):
         actual_id = len(history) - 1 - idx
         if not isinstance(item, dict):
@@ -42,20 +65,11 @@ else:
         except InvalidAnalysisError:
             metrics = None
 
-        verdict = metrics["verdict"] if metrics else "Unreadable entry"
-        st.markdown(f"""
-        <div class="log-card">
-            <div style="display:flex; justify-content:space-between; width:100%;">
-                <span style="color:#9ca3af; font-size:0.82rem;">🕒 Timestamp Log: {esc(item.get('timestamp', ''))}</span>
-                <span style="font-weight:700; color:var(--accent);">{esc(verdict)}</span>
-            </div>
-            <h5 style="margin:10px 0 5px; font-family:'Syne';">Query Fragment Snippet: "{esc(item.get('snippet', ''))}..."</h5>
-        </div>
-        """, unsafe_allow_html=True)
-        if metrics is None:
-            continue
-        restore_key = f"restore_{item.get('id') or actual_id}"
-        if st.button("🔄 Restore Analysis Cache into Viewport Workspace", key=restore_key):
-            st.session_state.active_result = item
-            st.success(
-                "Target entry metrics loaded! Go back to the 'Core Verification Gate' to check information metrics.")
+        with st.container(border=True, key=f"nl-entry-{actual_id}"):
+            ui.html(entry_markup(item, metrics))
+            if metrics is None:
+                st.caption("This entry could not be read, so it can't be restored.")
+                continue
+            restore_key = f"restore_{item.get('id') or actual_id}"
+            if st.button("Open in analyzer", key=restore_key):
+                restore(item)

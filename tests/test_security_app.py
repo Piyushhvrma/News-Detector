@@ -71,11 +71,17 @@ def test_model_output_cannot_inject_markdown_links_images_or_html(env, fake_groq
     for raw in ("![tracker](", "](javascript:", "](https://evil", "<img src=x",
                 "<script>", "<a href=", ":red[", "$\\href"):
         assert raw not in rendered, raw
-    # Bare URLs, www. names and e-mails carry a zero-width break so GFM cannot link them.
-    for broken in ("https\\:​//evil", "www​\\.evil", "help\\@​evil"):
-        assert broken in rendered, broken
-    # The text is still shown, just literally.
-    assert "\\!\\[tracker\\]" in rendered and "javascript\\:alert" in rendered
+    # Findings and flags are shown inside HTML blocks where every Markdown-significant
+    # character is an HTML entity, so no bare URL, www. name or e-mail address is left
+    # in the source for GFM to turn into a link.
+    for linkable in ("https://evil", "www.evil", "help@evil", "javascript:"):
+        assert linkable not in rendered, linkable
+    # The text is still shown, just literally (the browser decodes the entities).
+    assert "&#33;&#91;tracker&#93;" in rendered and "javascript&#58;alert" in rendered
+    # Each HTML block is a single line: a blank line would end the HTML block and let
+    # the rest of the text be parsed as Markdown.
+    html_blocks = [m.value for m in at.markdown if m.proto.allow_html]
+    assert html_blocks and all("\n" not in block for block in html_blocks)
 
 
 def test_headline_and_category_are_html_escaped(env, fake_groq):

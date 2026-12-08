@@ -3,27 +3,17 @@ from datetime import datetime
 
 import streamlit as st
 
+from core import ui
 from core.config import get_settings
 from core.llm import AnalysisError, analyze_content
 from core.ratelimit import session_allow, wait_message
-from core.render import esc, hide_error_details, safe_markdown, safe_url
+from core.render import hide_error_details, safe_markdown
 from core.search import DDG_AVAILABLE, MAX_QUERY_CHARS, SearchError, search_news
 from core.session import append_history
 
-st.set_page_config(page_title="Latest Streaming News", page_icon="📰",
-                   layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title=f"Latest news · {ui.APP_NAME}", page_icon=ui.PAGE_ICON,
+                   layout="wide", initial_sidebar_state="collapsed")
 hide_error_details()
-
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
-:root { --bg: #090d16; --card: #0f172a; --accent: #00f2fe; --text: #f8fafc; --muted: #64748b; }
-html, body, [class*="css"] { font-family: 'Inter', sans-serif; background-color: var(--bg) !important; color: var(--text); }
-.glass-panel { background: var(--card); border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 22px; margin-bottom: 15px; }
-.stButton > button, .stFormSubmitButton > button { background: var(--text) !important; color:var(--bg) !important; font-weight:600 !important; border:none !important; border-radius:8px !important; height:38px;}
-.stButton > button:hover, .stFormSubmitButton > button:hover { background: var(--accent) !important; }
-</style>
-""", unsafe_allow_html=True)
 
 DEFAULT_TOPIC = "IPL Cricket News"
 MAX_STORIES = 6
@@ -39,19 +29,24 @@ if "latest_news" not in st.session_state:
         "results": [],
         "error": None,
         "searched": False,
-        "verifications": {},  # article id -> {"ok": bool, "message": str}
+        "verifications": {},  # article id -> {"ok": bool, "message": str, ...}
     }
 feed = st.session_state.latest_news
 
 settings = get_settings()
 
-st.markdown('<h2 style="font-weight:700; color:var(--text); letter-spacing:-0.02em;">Latest Streaming News</h2>', unsafe_allow_html=True)
-st.markdown('<p style="color:var(--muted); margin-bottom:25px;">Track live stream channels. Choose any statement or segment to pass directly to accuracy calculation cycles.</p>', unsafe_allow_html=True)
+ui.page_setup(ui.LATEST_PAGE)
+ui.hero(
+    "Latest news",
+    "Search recent headlines",
+    "Find recent stories on any topic and send one to the AI for a credibility check. "
+    "Stories come from a web news search; they are not verified until you check them.",
+)
 
 
 def run_search(query: str) -> None:
     query = " ".join((query or "").split())
-    with st.spinner("Querying active streams..."):
+    with st.spinner("Searching recent news…"):
         try:
             results = search_news(query, max_results=MAX_STORIES)
             error = None
@@ -73,7 +68,7 @@ def verify_story(item: dict) -> None:
         feed["verifications"][item["id"]] = {"ok": False,
                                              "message": wait_message(wait, "analyses")}
         return
-    with st.spinner("Analyzing this story..."):
+    with st.spinner("Analyzing this story…"):
         try:
             metrics = analyze_content(
                 f"Title: {item.get('title', '')}\nBody: {item.get('body', '')}",
@@ -102,18 +97,49 @@ def verify_story(item: dict) -> None:
     st.session_state.active_result = record
     feed["verifications"][item["id"]] = {
         "ok": True,
-        "message": "Verification packet initialized! View the breakdown metrics in the "
-                   "primary workspace tab.",
+        "message": "Analysis ready. Open it on the Analyze page for the full breakdown.",
+        "verdict": metrics["verdict"],
+        "score": metrics["authenticity_score"],
     }
 
 
+def render_story(item: dict) -> None:
+    with st.container(border=True, key=f"nl-story-{item['id']}"):
+        ui.html(ui.story_markup(item))
+        # Keyed by the article's URL-based id, and resolved against the stored results,
+        # so a click always verifies exactly this story.
+        if st.button("Verify this story", key=f"verify_{item['id']}",
+                     use_container_width=True):
+            verify_story(item)
+
+        outcome = feed["verifications"].get(item["id"])
+        if outcome and outcome["ok"]:
+            score = ui.score_value(outcome.get("score"))
+            score_html = (f'<span class="nl-meta">Authenticity {score}/100</span>'
+                          if score is not None else "")
+            ui.html(f'<p class="nl-row">{ui.badge(outcome.get("verdict", ""))}'
+                    f'{score_html}</p>')
+            st.success(outcome["message"])
+            ui.page_link(ui.ANALYZE_PAGE, "Open the full analysis →")
+        elif outcome:
+            st.error(outcome["message"])
+
+
 if not DDG_AVAILABLE:
-    st.error("Dependency Error: Run 'pip install ddgs' to enable feeds.")
+    st.error("News search is not available: the 'ddgs' package is not installed. "
+             "Run 'pip install ddgs' to enable this page.")
 else:
-    with st.form("latest_news_search"):
-        stream_topic = st.text_input(
-            "🎯 Filter Stream Feed by Topic Keyword", value=feed["query"])
-        search_requested = st.form_submit_button("Search News")
+    with st.form("latest_news_search", border=False):
+        col_query, col_submit = st.columns([4, 1], vertical_alignment="bottom")
+        with col_query:
+            stream_topic = st.text_input(
+                "Topic", value=feed["query"],
+                placeholder="e.g. elections, climate policy, IPL",
+                help=f"Up to {MAX_QUERY_CHARS} characters. Searches run only when you "
+                     "press Search.")
+        with col_submit:
+            search_requested = st.form_submit_button("Search", type="primary",
+                                                     use_container_width=True)
 
     if search_requested:
         if not stream_topic.strip():
@@ -138,25 +164,13 @@ else:
         st.info(f"No news stories found for “{safe_markdown(feed['query'])}”. "
                 "Try a broader topic.")
 
-    for item in feed["results"]:
-        href = safe_url(item.get("url"))
-        link = (f'<p style="margin:0;"><a href="{href}" target="_blank" rel="noopener noreferrer" '
-                f'style="color:var(--accent); font-size:0.85rem;">Read the original story ↗</a></p>'
-                if href else "")
-        st.markdown(f"""
-        <div class="glass-panel">
-            <span style="background:rgba(0,242,254,0.08); color:#00f2fe; padding:4px 10px; border-radius:6px; font-size:0.75rem; font-weight:600;">{esc(item.get('source') or 'Feed Wire')}</span>
-            <h4 style="margin:10px 0 6px; font-weight:600;">{esc(item.get('title'))}</h4>
-            <p style="font-size:0.92rem; color:#cbd5e1; margin-bottom:15px;">{esc(item.get('body'))}</p>
-            {link}
-        </div>
-        """, unsafe_allow_html=True)
-
-        # Keyed by the article's URL-based id, and resolved against the stored results,
-        # so a click always verifies exactly this story.
-        if st.button("Intercept & Verify Context Parameters", key=f"verify_{item['id']}"):
-            verify_story(item)
-
-        outcome = feed["verifications"].get(item["id"])
-        if outcome:
-            (st.success if outcome["ok"] else st.error)(outcome["message"])
+    if feed["results"]:
+        count = len(feed["results"])
+        ui.section_heading(
+            "Stories",
+            ui.text(f"{count} {'story' if count == 1 else 'stories'} for “{feed['query']}”"))
+        for start in range(0, count, 2):
+            columns = st.columns(2, gap="medium")
+            for column, item in zip(columns, feed["results"][start:start + 2]):
+                with column:
+                    render_story(item)

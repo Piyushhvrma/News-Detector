@@ -2,14 +2,16 @@ import logging
 import uuid
 from dataclasses import asdict
 from datetime import datetime
+from urllib.parse import urlsplit
 
 import streamlit as st
 
+from core import ui
 from core.config import EXTRACTION_CACHE_TTL_SECONDS, MAX_PASTED_CHARS, get_settings
 from core.extraction import ExtractionError, extract_article, normalize_url
-from core.llm import AnalysisError, analyze_content
+from core.llm import CATEGORY_SCOPES, AnalysisError, analyze_content
 from core.ratelimit import session_allow, wait_message
-from core.render import esc, hide_error_details, safe_markdown, safe_url
+from core.render import hide_error_details, safe_markdown, safe_url
 from core.search import SearchError, search_news
 from core.session import append_history
 from core.validation import InvalidAnalysisError, normalize_analysis
@@ -18,113 +20,29 @@ logger = logging.getLogger("news_detector.app")
 hide_error_details()
 
 st.set_page_config(
-    page_title="Detect Fake News Engine",
-    page_icon="🔍",
+    page_title=f"Analyze · {ui.APP_NAME}",
+    page_icon=ui.PAGE_ICON,
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="collapsed",
 )
 
-# Minimalist Ultra-Modern Dark Theme CSS
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
-
-:root {
-    --bg: #090d16;
-    --surface: #0f172a;
-    --border: rgba(255, 255, 255, 0.08);
-    --accent: #00f2fe;
-    --text: #f8fafc;
-    --muted: #64748b;
-    --green: #10b981;
-    --yellow: #f59e0b;
-    --red: #ef4444;
-}
-
-html, body, [class*="css"] { 
-    font-family: 'Inter', sans-serif; 
-    background-color: var(--bg) !important; 
-    color: var(--text); 
-}
-
-.stApp { background: var(--bg); }
-#MainMenu, footer, header { visibility: hidden; }
-
-/* Clean Typography Header */
-.header-container { text-align: center; padding: 2.5rem 0 1.5rem 0; }
-.main-title { font-size: 2.8rem; font-weight: 700; color: var(--text); letter-spacing: -0.03em; margin: 0; }
-.sub-title { color: var(--muted); font-size: 1rem; margin-top: 0.4rem; }
-
-/* Modern Input Workspace Cards */
-.input-card { 
-    background: #0f172a;
-    border: 1px solid var(--border); 
-    border-radius: 12px; 
-    padding: 20px; 
-    margin-bottom: 20px;
-}
-.input-header { font-size: 1.1rem; font-weight: 600; color: var(--text); margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }
-
-/* Metrics Panel Layout */
-.metric-card { background: #0f172a; border: 1px solid var(--border); border-radius: 12px; padding: 20px; text-align: center; }
-.metric-value { font-size: 2.6rem; font-weight: 700; line-height: 1; margin-bottom: 4px; }
-
-.verdict-banner { border-radius: 12px; padding: 20px; margin-bottom: 25px; border-left: 4px solid; font-size: 1.05rem; background: #0f172a; }
-.v-Credible { border-color: var(--green); color: #a7f3d0; }
-.v-Questionable { border-color: var(--yellow); color: #fde68a; }
-.v-Fake { border-color: var(--red); color: #fca5a5; }
-
-/* Sleek Minimalist Action Button */
-.stButton > button { 
-    width: 100%; height: 48px; 
-    background: var(--text) !important; 
-    color: var(--bg) !important; 
-    border: none !important; 
-    border-radius: 8px !important; 
-    font-weight: 600 !important; 
-    font-size: 1rem !important;
-    transition: all 0.2s ease;
-}
-.stButton > button:hover {
-    background: var(--accent) !important;
-    box-shadow: 0 0 20px rgba(0, 242, 254, 0.3);
-}
-</style>
-""", unsafe_allow_html=True)
-
-# Shared Multi-Page Session Cache Memory
+# Shared multi-page session state
 if "history" not in st.session_state:
     st.session_state.history = []
 if "active_result" not in st.session_state:
     st.session_state.active_result = None
 
-st.markdown('<div class="header-container"><div class="main-title">Detect Fake News Engine</div><div class="sub-title">Real-time credibility verification and automated source mapping</div></div>', unsafe_allow_html=True)
-
-# Grid Layout Split
-col_left, col_right = st.columns(2)
-
-with col_left:
-    st.markdown('<div class="input-card">', unsafe_allow_html=True)
-    st.markdown('<div class="input-header">📄 Paste Text Context</div>',
-                unsafe_allow_html=True)
-    pasted_text = st.text_area("Plain Text Context", height=140,
-                               placeholder="Paste article content, headlines, or statements to analyze...", label_visibility="collapsed")
-    st.markdown('</div>', unsafe_allow_html=True)
-
-with col_right:
-    st.markdown('<div class="input-card">', unsafe_allow_html=True)
-    st.markdown('<div class="input-header">🔗 Scan Web Link</div>',
-                unsafe_allow_html=True)
-    pasted_url = st.text_input(
-        "Direct Web URL Source", placeholder="Enter a news URL link to automatically extract text...", label_visibility="collapsed")
-    st.markdown('<p style="color:var(--muted); font-size:0.85rem; margin-top:38px;">Leave blank to default to the plain text box container input value.</p>', unsafe_allow_html=True)
-    st.markdown('</div>', unsafe_allow_html=True)
-
-selected_topic_category = st.selectbox("📂 Filter by Category Scope", [
-                                       "All-Detect", "Sports", "Politics", "Technology", "Science", "Business & Economy", "World News"])
-
+ui.page_setup(ui.ANALYZE_PAGE)
+ui.hero(
+    "AI-powered news analysis & verification",
+    "Check a story before you share it",
+    "Paste an article or a link. An AI model reviews the writing for credibility "
+    "signals and red flags, and a news search looks for related coverage. "
+    "Results are advisory, not a verdict of truth.",
+)
 
 RELATED_RESULTS = 3
+TOPIC_LABELS = {"All-Detect": "Any topic (automatic)"}
 
 
 @st.cache_data(ttl=EXTRACTION_CACHE_TTL_SECONDS, max_entries=128, show_spinner=False)
@@ -160,7 +78,7 @@ def within_session_limit() -> bool:
 def resolve_input(text_value: str, url_value: str):
     """Return (analysis_text, article_title, source_url), or None after showing a message.
 
-    A filled-in link takes precedence over pasted text (as the hint text says).
+    A filled-in link takes precedence over pasted text (the input panel says so).
     The link is only fetched here, i.e. when the user clicks Analyze.
     """
     url_value = (url_value or "").strip()
@@ -169,7 +87,7 @@ def resolve_input(text_value: str, url_value: str):
             url = normalize_url(url_value)
             if not within_session_limit():
                 return None
-            with st.spinner("Reading the article from the link..."):
+            with st.spinner("Reading the article from the link…"):
                 article = extract_article_cached(url)
         except ExtractionError as exc:
             st.error(f"Couldn't read that link: {exc.user_message}")
@@ -183,14 +101,76 @@ def resolve_input(text_value: str, url_value: str):
         if not within_session_limit():
             return None
         return text_value.strip(), "", None
-    st.error("Input Error: Please paste text context or enter an online link to parse.")
+    st.error("Nothing to analyze yet. Please paste some text or enter an article link.")
     return None
+
+
+def link_host(value: str) -> str:
+    """Host name typed in the link field, for the 'ready' line (not validated here)."""
+    candidate = value.strip()
+    if "://" not in candidate:
+        candidate = "https://" + candidate
+    try:
+        return urlsplit(candidate).hostname or ""
+    except ValueError:
+        return ""
 
 
 settings = get_settings()
 
-st.markdown("<br>", unsafe_allow_html=True)
-if st.button("Analyze Content Credibility"):
+# ------------------------------------------------------------------ input panel
+
+ui.section_heading("Analyze a story", flush=True)
+with st.container(border=True, key="nl-input"):
+    tab_text, tab_link = st.tabs(["Paste text", "Article link"])
+    with tab_text:
+        pasted_text = st.text_area(
+            "Article text, headline or claim",
+            height=180,
+            placeholder="Paste the article, a headline or a statement you want to check…",
+            help="Plain text only. The first "
+                 f"{settings.max_input_chars:,} characters are sent to the AI model.",
+        )
+        char_count = len(pasted_text or "")
+        if char_count > MAX_PASTED_CHARS:
+            st.caption(f"{char_count:,} / {MAX_PASTED_CHARS:,} characters, over the limit. "
+                       "Please shorten the text.")
+        else:
+            st.caption(f"{char_count:,} / {MAX_PASTED_CHARS:,} characters")
+    with tab_link:
+        pasted_url = st.text_input(
+            "Article URL",
+            placeholder="https://www.example.com/news/story",
+            help="Public web pages only. The page is downloaded once, when you click "
+                 "Analyze.",
+        )
+        st.caption("If a link is entered, it is analyzed instead of any pasted text.")
+
+    col_topic, col_action = st.columns([3, 2], vertical_alignment="bottom")
+    with col_topic:
+        selected_topic_category = st.selectbox(
+            "Topic focus",
+            CATEGORY_SCOPES,
+            format_func=lambda scope: TOPIC_LABELS.get(scope, scope),
+            help="Tells the AI which subject area to keep in mind.",
+        )
+    with col_action:
+        analyze_clicked = st.button("Analyze credibility", type="primary",
+                                    use_container_width=True, key="analyze")
+
+    if (pasted_url or "").strip():
+        where = link_host(pasted_url)
+        message = f"Ready: the article at {where}" if where else "Ready: the link you entered"
+        if (pasted_text or "").strip():
+            message += " (the link is used instead of the pasted text)"
+        ui.status_line(message + ".", ready=True)
+    elif (pasted_text or "").strip():
+        ui.status_line(f"Ready: pasted text, {len(pasted_text.strip()):,} characters.",
+                       ready=True)
+    else:
+        ui.status_line("Paste text or enter an article link to begin.", ready=False)
+
+if analyze_clicked:
     resolved = None
     if not settings.has_api_key:
         # Checked before any fetch so a missing key never costs a scrape.
@@ -203,7 +183,7 @@ if st.button("Analyze Content Credibility"):
         analysis_text, article_title, source_url = resolved
         metrics = None
         related, related_status = [], "not_searched"
-        with st.spinner("Evaluating data metrics against current open global indexes..."):
+        with st.spinner("Analyzing with the AI model… this can take a few seconds."):
             try:
                 metrics = analyze_content(
                     analysis_text, selected_topic_category, settings=settings)
@@ -213,11 +193,11 @@ if st.button("Analyze Content Credibility"):
                 logger.exception("Unexpected error during analysis")
                 st.error("Something went wrong while analyzing this content. Please try again.")
 
-            if metrics:
+        if metrics:
+            with st.spinner("Looking for related coverage…"):
                 related, related_status = fetch_related_coverage(
                     build_search_query(article_title, analysis_text))
 
-        if metrics:
             compiled_packet = {
                 "id": uuid.uuid4().hex,
                 "timestamp": datetime.now().strftime("%H:%M · %d %b %Y"),
@@ -233,7 +213,8 @@ if st.button("Analyze Content Credibility"):
             append_history(st.session_state, compiled_packet)
             st.rerun()
 
-# Render Metric Analytics Breakdowns
+# ------------------------------------------------------------------ results
+
 res_packet = st.session_state.active_result
 metrics = None
 if res_packet:
@@ -245,86 +226,46 @@ if res_packet:
         st.warning("The previous result could not be displayed. Please run the analysis again.")
 
 
-def score_markup(value, color):
-    if value is None:
-        return '<div class="metric-value" style="color:var(--muted);">N/A</div>'
-    return f'<div class="metric-value" style="color:{color};">{value}</div>'
+def result_meta(packet: dict) -> str:
+    """Escaped meta line: time, source link or 'pasted text'."""
+    parts = []
+    if packet.get("timestamp"):
+        parts.append(ui.text(packet["timestamp"]))
+    href = safe_url(packet.get("source_url"))
+    if href:
+        parts.append(f'<a href="{href}" target="_blank" rel="noopener noreferrer">'
+                     f'{ui.host(packet.get("source_url"))}<span aria-hidden="true"> ↗</span>'
+                     '<span class="nl-sr"> (opens in a new tab)</span></a>')
+    elif packet.get("input_chars"):
+        parts.append("Pasted text")
+    return '<span class="nl-dot" aria-hidden="true">·</span>'.join(parts)
 
 
 if metrics:
-    verdict_level = metrics["verdict"]
+    ui.section_heading("Assessment", result_meta(res_packet))
 
-    st.markdown(f"""
-    <div class="verdict-banner v-{verdict_level}">
-        <h3 style="margin:0; font-weight:600;">System Assessment Status: {esc(verdict_level)}</h3>
-        <p style="margin:10px 0 0; line-height:1.6; font-size:1.05rem;"><b>Headline Context Analysis:</b> {esc(metrics['headline_status'] or 'No explanation was provided.')}</p>
-    </div>
-    """, unsafe_allow_html=True)
-
-    if metrics["validation_notes"]:
-        st.caption("⚠️ Parts of the AI response were missing or malformed and were "
-                   "replaced with safe defaults: "
-                   + " ".join(safe_markdown(note) for note in metrics["validation_notes"]))
     analyzed_chars = res_packet.get("analyzed_chars")
     input_chars = res_packet.get("input_chars")
     if isinstance(analyzed_chars, int) and isinstance(input_chars, int) and input_chars > analyzed_chars:
         st.caption(f"Only the first {analyzed_chars:,} of {input_chars:,} characters "
                    "were analyzed.")
 
-    col_m1, col_m2, col_m3 = st.columns(3)
-    with col_m1:
-        score = metrics["authenticity_score"]
-        c = "var(--green)" if (score or 0) > 70 else (
-            "var(--yellow)" if (score or 0) > 40 else "var(--red)")
-        st.markdown(
-            f'<div class="metric-card">{score_markup(score, c)}<small style="color:var(--muted); font-weight:500;">AUTHENTICITY INDEX</small></div>', unsafe_allow_html=True)
-    with col_m2:
-        bias = metrics["bias_score"]
-        c = "var(--green)" if (bias or 0) < 30 else (
-            "var(--yellow)" if (bias or 0) < 60 else "var(--red)")
-        st.markdown(
-            f'<div class="metric-card">{score_markup(bias, c)}<small style="color:var(--muted); font-weight:500;">BIAS SCORE VARIATION</small></div>', unsafe_allow_html=True)
-    with col_m3:
-        st.markdown(
-            f'<div class="metric-card"><div class="metric-value" style="color:var(--accent); font-size:1.5rem; padding-top:6px;">{esc(metrics["category"])}</div><small style="color:var(--muted); font-weight:500;">TOPIC CATEGORY</small></div>', unsafe_allow_html=True)
+    ui.verdict_panel(metrics)
+    ui.stat_cards(metrics)
+    ui.summary_panel(metrics["headline_status"])
+    ui.findings_and_flags(metrics.get("key_findings", []), metrics.get("red_flags", []))
 
-    col_out_l, col_out_r = st.columns(2)
-    with col_out_l:
-        st.markdown(
-            '<div class="input-card" style="margin-top:20px;"><h4>📋 Structural Fact-Check Details</h4>', unsafe_allow_html=True)
-        for insight in metrics.get("key_findings", []):
-            st.write(f"• {safe_markdown(insight)}")
-        st.markdown('</div>', unsafe_allow_html=True)
-    with col_out_r:
-        st.markdown(
-            '<div class="input-card" style="margin-top:20px;"><h4>🚩 Critical Flaws & Red Flags</h4>', unsafe_allow_html=True)
-        flags = metrics.get("red_flags", [])
-        if flags:
-            for flag in flags:
-                st.write(f"🔴 {safe_markdown(flag)}")
-        else:
-            st.write(
-                "🟢 No deceptive reporting patterns or contextual fallacies detected.")
-        st.markdown('</div>', unsafe_allow_html=True)
+    if metrics["validation_notes"]:
+        st.caption("Parts of the AI response were missing or malformed and were "
+                   "replaced with safe defaults: "
+                   + " ".join(safe_markdown(note) for note in metrics["validation_notes"]))
 
-    st.markdown('<div class="input-card"><h3>🌐 Live Web References & Source Reports</h3>',
-                unsafe_allow_html=True)
     related_stories = [s for s in (res_packet.get("related") or []) if isinstance(s, dict)]
     related_status = res_packet.get("related_status", "ok")
+    ui.section_heading("Related coverage",
+                      ui.text("From a web news search. Not reviewed by the AI."))
     if related_stories:
-        for story in related_stories:
-            href = safe_url(story.get("url"))
-            title_html = esc(story.get("title") or story.get("url") or "Untitled story")
-            link_style = "color:var(--accent); font-weight:600; text-decoration:none; font-size:1rem;"
-            headline = (f'<a href="{href}" target="_blank" rel="noopener noreferrer" style="{link_style}">{title_html}</a>'
-                        if href else f'<span style="{link_style}">{title_html}</span>')
-            st.markdown(f"""
-            <div style="padding:15px; background:rgba(255,255,255,0.01); border-radius:8px; margin-bottom:12px; border-left:3px solid var(--accent);">
-                {headline}<br>
-                <small style="color:var(--muted);">{esc(story.get('source'))}</small>
-                <p style="margin:6px 0 0; font-size:0.9rem; color:#cbd5e1;">{esc(story.get('body'))}</p>
-            </div>
-            """, unsafe_allow_html=True)
+        ui.story_list(related_stories)
     elif related_status == "failed":
         st.info("Related coverage couldn't be loaded right now because the news search "
                 "service didn't respond. The analysis above is unaffected.")
@@ -336,6 +277,9 @@ if metrics:
     elif related_status == "not_searched":
         st.info("Related coverage was not searched for this item.")
     else:
-        st.info(
-            "No mainstream open web cross-references found for this statement right now.")
-    st.markdown('</div>', unsafe_allow_html=True)
+        st.info("No related coverage was found for this story right now.")
+
+    ui.note("About this assessment.", ui.ADVISORY)
+
+    with st.expander("Copy this result as text"):
+        st.code(ui.result_as_text(res_packet, metrics), language=None, wrap_lines=True)

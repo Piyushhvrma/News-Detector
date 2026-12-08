@@ -30,11 +30,26 @@ The engine targets the discrepancy between sensational headlines and objective r
 | **📰 Live Stream Desk** | Connects directly to streaming wire networks allowing manual interception of live global breaking news. |
 | **🕒 State Logger** | Maintains structural metrics logs across a user session, providing on-demand restoration capabilities. |
 
+### Interface
+* **Pages:** *Analyze* (paste text or an article link, then read the assessment), *Latest news*
+  (search recent headlines and verify a story) and *History* (this session's analyses, which
+  can be reopened in the analyzer). Navigation is in the page header; direct links such as
+  `/Latest_News` and `/History` work.
+* **Results:** the AI verdict (shown with an icon and a word, never by color alone), the
+  authenticity and bias scores (model estimates on a 0–100 scale, not probabilities), the topic,
+  a summary, key findings, red flags and related coverage, followed by an advisory note and a
+  plain-text copy of the result.
+* **Light and dark mode:** the app follows the device's light/dark setting. Visitors can also
+  choose a theme in Streamlit's menu (⋮ → *Settings*). The app sets no `[theme]` configuration.
+* **Accessibility and performance:** keyboard focus outlines, 44 px touch targets for the main
+  controls, reduced motion when the device asks for it, and no remote fonts or scripts
+  (only the fonts bundled with Streamlit are used).
+
 ---
 
 ## 🛠️ Tech Stack & Dependencies
 
-* **Frontend Framework:** Streamlit (custom minimalist dark theme)
+* **Frontend Framework:** Streamlit, with a small shared design system (`core/ui.py`) that works in light and dark mode
 * **LLM Orchestration:** Groq Official Python SDK (`openai/gpt-oss-120b` by default)
 * **Live Data Engine:** DuckDuckGo News (via the `ddgs` package)
 * **Content Extraction Engine:** Newspaper3k Scraper Library (with robust text fallbacks)
@@ -128,6 +143,8 @@ several layers of protection. They reduce risk; they do not make the app immune 
 * Model output, search results and user text are HTML-escaped inside the app's HTML, and
   Markdown-escaped where Streamlit renders Markdown, so they cannot add links, images or
   scripts. Story links must be absolute `http(s)` URLs, so `javascript:` links are dropped.
+* The app's HTML snippets are always rendered as a single line, so text containing blank
+  lines cannot end the HTML block and be read as Markdown.
 * Unexpected errors show a generic message instead of a traceback.
 
 **Abuse limits and data limits**

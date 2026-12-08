@@ -44,6 +44,11 @@ def all_markdown(at):
     return texts(at.markdown)
 
 
+def verdict_shown(at, verdict):
+    """The result panel shows this verdict as its headline word."""
+    return f'<p class="nl-verdict-label">{verdict}</p>' in all_markdown(at)
+
+
 # ------------------------------------------------------------------ main page
 
 def test_typing_and_widget_changes_never_fetch(fetch_counter, fake_groq):
@@ -65,7 +70,7 @@ def test_url_is_fetched_once_per_analysis_and_cached(fetch_counter, fake_groq, f
     assert "SHOULD_NOT_APPEAR" not in fake_groq.calls[0]["messages"][1]["content"]
     # The related-coverage query uses the article title, not page boilerplate.
     assert fake_ddgs.calls == ["Council approves new bridge"]
-    assert "System Assessment Status: Credible" in all_markdown(at)
+    assert verdict_shown(at, "Credible")
     assert not at.exception and not at.error
 
     # Same URL again: no second download, and the identical analysis request is
@@ -73,7 +78,7 @@ def test_url_is_fetched_once_per_analysis_and_cached(fetch_counter, fake_groq, f
     at.button[0].click().run()
     assert len(fetch_counter) == 1 and len(fake_groq.calls) == 1
     assert len(at.session_state.history) == 2
-    assert "System Assessment Status: Credible" in all_markdown(at)
+    assert verdict_shown(at, "Credible")
 
     # A different category is a different request.
     at.selectbox[0].select("Politics").run()
@@ -105,7 +110,7 @@ def test_invalid_url_is_reported(fetch_counter, fake_groq):
 def test_empty_input_error(fetch_counter, fake_groq):
     at = AppTest.from_file(APP, default_timeout=TIMEOUT).run()
     at.button[0].click().run()
-    assert "Please paste text context" in texts(at.error)
+    assert "Nothing to analyze yet" in texts(at.error)
     assert fake_groq.calls == []
 
 
@@ -137,7 +142,7 @@ def test_partially_invalid_ai_output_renders_safely(fetch_counter, fake_groq):
     at.button[0].click().run()
     md = all_markdown(at)
     assert not at.exception
-    assert "System Assessment Status: Questionable" in md
+    assert verdict_shown(at, "Questionable")
     assert "N/A" in md and ">45<" in md
     assert "<img src=x" not in md and "&lt;img src=x" in md
     assert "safe defaults" in texts(at.caption)
@@ -154,7 +159,7 @@ def test_corrupt_active_result_does_not_crash(env):
     at.session_state["active_result"] = {"metrics": {"verdict": "Fake",
                                                      "authenticity_score": "80"}}
     at.run()
-    assert not at.exception and "System Assessment Status: Fake" in all_markdown(at)
+    assert not at.exception and verdict_shown(at, "Fake")
 
 
 def test_related_search_failure_is_explained(fetch_counter, fake_groq, fake_ddgs):
@@ -162,7 +167,7 @@ def test_related_search_failure_is_explained(fetch_counter, fake_groq, fake_ddgs
     at = AppTest.from_file(APP, default_timeout=TIMEOUT).run()
     at.text_area[0].input("Some claim to check").run()
     at.button[0].click().run()
-    assert not at.exception and "System Assessment Status: Credible" in all_markdown(at)
+    assert not at.exception and verdict_shown(at, "Credible")
     assert "news search service didn't respond" in texts(at.info)
 
 
@@ -198,7 +203,7 @@ def test_latest_news_searches_once_and_verifies_exact_story(env, fake_groq, fake
     record = at.session_state.history[-1]
     assert record["snippet"] == "Story 2" and record["source_url"] == "https://news.example/2"
     assert record["related_status"] == "not_searched"
-    assert "Verification packet initialized" in texts(at.success)
+    assert "Analysis ready" in texts(at.success)
     assert not at.exception
 
 
@@ -254,10 +259,10 @@ def test_history_renders_valid_legacy_and_broken_entries(env):
 
     at.button(key="restore_a1").click().run()
     assert at.session_state.active_result["id"] == "a1"
-    assert "Target entry metrics loaded" in texts(at.success)
+    assert "Restored" in texts(at.success)
 
 
 def test_history_empty_state(env):
     at = AppTest.from_file(HISTORY, default_timeout=TIMEOUT).run()
-    assert "No query evaluation metrics recorded" in texts(at.info)
+    assert "No analyses yet" in all_markdown(at)
     assert not at.exception
