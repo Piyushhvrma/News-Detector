@@ -1,10 +1,11 @@
 import streamlit as st
 
-from core.render import esc
+from core.render import esc, hide_error_details
 from core.validation import InvalidAnalysisError, normalize_analysis
 
 st.set_page_config(page_title="TruthLens · Logs", page_icon="🕒",
                    layout="wide", initial_sidebar_state="collapsed")
+hide_error_details()
 
 st.markdown("""
 <style>

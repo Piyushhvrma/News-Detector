@@ -30,9 +30,16 @@ def test_request_uses_central_configuration(fake_groq):
     assert init == {"api_key": FAKE_KEY, "timeout": 30.0, "max_retries": 1}
 
 
+def untrusted_payload(call) -> str:
+    """The analyzed text, without the random boundary lines around it."""
+    lines = call["messages"][1]["content"].split("\n")
+    assert lines[0].startswith("<<<CONTENT ") and lines[-1].startswith("<<<END CONTENT ")
+    return "\n".join(lines[1:-1])
+
+
 def test_input_is_truncated_to_configured_length(fake_groq):
     analyze_content("x" * 9000, settings=Settings(groq_api_key=FAKE_KEY, max_input_chars=500))
-    assert len(fake_groq.calls[0]["messages"][1]["content"]) == 500
+    assert untrusted_payload(fake_groq.calls[0]) == "x" * 500
 
 
 def test_reasoning_effort_not_sent_to_other_models(fake_groq):

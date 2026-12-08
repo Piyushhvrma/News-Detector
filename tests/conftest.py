@@ -1,4 +1,4 @@
-"""Shared fixtures. Every external service (Groq, HTTP, DuckDuckGo) is faked."""
+"""Shared fixtures. Every external service (Groq, HTTP, DNS, DuckDuckGo) is faked."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import urllib3
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -62,8 +63,16 @@ class FakeGroq:
         pass
 
 
+class RatelimitException(Exception):
+    """Same class name as ddgs.exceptions.RatelimitException (mapping is by name)."""
+
+
+class TimeoutException(Exception):
+    """Same class name as ddgs.exceptions.TimeoutException."""
+
+
 class FakeDDGS:
-    """Stands in for duckduckgo_search.DDGS. Set `results` or `error`."""
+    """Stands in for ddgs.DDGS. Set `results` or `error`."""
 
     calls: list = []
     results: list = []
@@ -104,13 +113,109 @@ def fake_ddgs(monkeypatch):
     return FakeDDGS
 
 
+SETTING_NAMES = (
+    "GROQ_API_KEY", "GROQ_MODEL", "GROQ_TIMEOUT_SECONDS", "GROQ_MAX_RETRIES",
+    "GROQ_TEMPERATURE", "GROQ_MAX_COMPLETION_TOKENS", "GROQ_REASONING_EFFORT",
+    "MAX_INPUT_CHARS", "SESSION_ANALYSES_PER_MINUTE", "SESSION_SEARCHES_PER_MINUTE",
+    "GLOBAL_ANALYSES_PER_MINUTE", "GLOBAL_SEARCHES_PER_MINUTE", "ANALYSIS_CACHE_TTL_SECONDS",
+)
+
+
+@pytest.fixture(autouse=True)
+def isolated_state(monkeypatch):
+    """Every test starts with empty caches and rate limiters and never reads .env."""
+    import core.llm
+    import core.search
+
+    monkeypatch.setattr("core.config.load_dotenv", lambda *a, **k: False)
+    for module in (core.llm, core.search):
+        module.reset_rate_limits()
+    core.llm.clear_analysis_cache()
+    core.search.clear_search_cache()
+    yield
+    for module in (core.llm, core.search):
+        module.reset_rate_limits()
+    core.llm.clear_analysis_cache()
+    core.search.clear_search_cache()
+
+
 @pytest.fixture
 def clean_env(monkeypatch):
     """Remove app settings from the environment so tests control them."""
-    for name in ("GROQ_API_KEY", "GROQ_MODEL", "GROQ_TIMEOUT_SECONDS", "GROQ_MAX_RETRIES",
-                 "GROQ_TEMPERATURE", "GROQ_MAX_COMPLETION_TOKENS", "GROQ_REASONING_EFFORT",
-                 "MAX_INPUT_CHARS"):
+    for name in SETTING_NAMES:
         monkeypatch.delenv(name, raising=False)
-    # Never pick up a developer's real .env during tests.
-    monkeypatch.setattr("core.config.load_dotenv", lambda *a, **k: False)
     return monkeypatch
+
+
+# ----------------------------------------------------------------- fake network
+
+
+class FakeHTTPResponse:
+    """Mimics the parts of urllib3.HTTPResponse that core.netguard uses."""
+
+    def __init__(self, status=200, headers=None, chunks=(b"",), stream_error=None):
+        self.status = status
+        base = {"Content-Type": "text/html; charset=utf-8"}
+        self.headers = urllib3.HTTPHeaderDict({**base, **(headers or {})})
+        self._chunks = list(chunks)
+        self._stream_error = stream_error
+        self.released = False
+
+    def read1(self, amt=None, decode_content=None):
+        assert decode_content is False  # netguard decodes itself, with a cap
+        if self._chunks:
+            return self._chunks.pop(0)
+        if self._stream_error:
+            raise self._stream_error
+        return b""
+
+    def release_conn(self):
+        self.released = True
+
+
+class FakeNet:
+    """Fake DNS + transport for core.netguard.
+
+    ``dns`` maps hostname -> list of IPs (or an Exception). ``routes`` maps a full URL
+    to a FakeHTTPResponse, a list of them (served in order) or an Exception.
+    ``opened`` records (ip, port, host_header, request_target) for every connection.
+    """
+
+    def __init__(self):
+        self.dns: dict = {}
+        self.routes: dict = {}
+        self.lookups: list = []
+        self.opened: list = []
+
+    def resolve(self, host, port, timeout=None):
+        from core.netguard import FetchError
+
+        self.lookups.append(host)
+        answer = self.dns.get(host, ["93.184.216.34"])
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is None:
+            raise FetchError("That website could not be found. Check the link.",
+                             kind="network")
+        return list(answer)
+
+    def open(self, target, ip, headers, deadline):
+        self.opened.append((ip, target.port, target.host_header, target.request_target))
+        route = self.routes.get(target.url)
+        if isinstance(route, list):
+            route = route.pop(0) if route else None
+        if route is None:
+            route = FakeHTTPResponse(chunks=[b"<p>default page</p>"])
+        if isinstance(route, BaseException):
+            raise route
+        return route, SimpleNamespace(close=lambda: None)
+
+
+@pytest.fixture
+def fake_net(monkeypatch):
+    import core.netguard
+
+    net = FakeNet()
+    monkeypatch.setattr(core.netguard, "resolve_host", net.resolve)
+    monkeypatch.setattr(core.netguard, "_open", net.open)
+    return net

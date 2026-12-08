@@ -5,14 +5,17 @@ from datetime import datetime
 
 import streamlit as st
 
-from core.config import EXTRACTION_CACHE_TTL_SECONDS, get_settings
+from core.config import EXTRACTION_CACHE_TTL_SECONDS, MAX_PASTED_CHARS, get_settings
 from core.extraction import ExtractionError, extract_article, normalize_url
 from core.llm import AnalysisError, analyze_content
-from core.render import esc, safe_url
+from core.ratelimit import session_allow, wait_message
+from core.render import esc, hide_error_details, safe_markdown, safe_url
 from core.search import SearchError, search_news
+from core.session import append_history
 from core.validation import InvalidAnalysisError, normalize_analysis
 
 logger = logging.getLogger("news_detector.app")
+hide_error_details()
 
 st.set_page_config(
     page_title="Detect Fake News Engine",
@@ -132,19 +135,30 @@ def extract_article_cached(url: str) -> dict:
 
 
 def fetch_related_coverage(query: str) -> tuple[list, str]:
-    """Return (stories, status). status: ok | failed | unavailable."""
+    """Return (stories, status). status: ok | failed | unavailable | rate_limited."""
     try:
         return search_news(query, max_results=RELATED_RESULTS), "ok"
     except SearchError as exc:
-        return [], ("unavailable" if exc.kind == "unavailable" else "failed")
+        if exc.kind in ("unavailable", "rate_limited"):
+            return [], exc.kind
+        return [], "failed"
 
 
 def build_search_query(article_title: str, text: str) -> str:
     return " ".join((article_title or text[:80]).split())
 
 
+def within_session_limit() -> bool:
+    """Per-session analysis limit. Checked after cheap input validation (so typos don't
+    use it up) and before any fetch or AI call (so a blocked request costs neither)."""
+    wait = session_allow(st.session_state, "analysis", settings.session_analyses_per_minute)
+    if wait:
+        st.warning(wait_message(wait, "analyses"))
+    return not wait
+
+
 def resolve_input(text_value: str, url_value: str):
-    """Return (analysis_text, article_title, source_url), or None after showing an error.
+    """Return (analysis_text, article_title, source_url), or None after showing a message.
 
     A filled-in link takes precedence over pasted text (as the hint text says).
     The link is only fetched here, i.e. when the user clicks Analyze.
@@ -153,6 +167,8 @@ def resolve_input(text_value: str, url_value: str):
     if url_value:
         try:
             url = normalize_url(url_value)
+            if not within_session_limit():
+                return None
             with st.spinner("Reading the article from the link..."):
                 article = extract_article_cached(url)
         except ExtractionError as exc:
@@ -160,6 +176,12 @@ def resolve_input(text_value: str, url_value: str):
             return None
         return article["text"], article["title"], article["final_url"]
     if (text_value or "").strip():
+        if len(text_value) > MAX_PASTED_CHARS:
+            st.error(f"The pasted text is too long ({len(text_value):,} characters). Please "
+                     f"paste at most {MAX_PASTED_CHARS:,} characters.")
+            return None
+        if not within_session_limit():
+            return None
         return text_value.strip(), "", None
     st.error("Input Error: Please paste text context or enter an online link to parse.")
     return None
@@ -208,7 +230,7 @@ if st.button("Analyze Content Credibility"):
                 "analyzed_chars": min(len(analysis_text), settings.max_input_chars),
             }
             st.session_state.active_result = compiled_packet
-            st.session_state.history.append(compiled_packet)
+            append_history(st.session_state, compiled_packet)
             st.rerun()
 
 # Render Metric Analytics Breakdowns
@@ -241,7 +263,8 @@ if metrics:
 
     if metrics["validation_notes"]:
         st.caption("⚠️ Parts of the AI response were missing or malformed and were "
-                   "replaced with safe defaults: " + " ".join(metrics["validation_notes"]))
+                   "replaced with safe defaults: "
+                   + " ".join(safe_markdown(note) for note in metrics["validation_notes"]))
     analyzed_chars = res_packet.get("analyzed_chars")
     input_chars = res_packet.get("input_chars")
     if isinstance(analyzed_chars, int) and isinstance(input_chars, int) and input_chars > analyzed_chars:
@@ -270,7 +293,7 @@ if metrics:
         st.markdown(
             '<div class="input-card" style="margin-top:20px;"><h4>📋 Structural Fact-Check Details</h4>', unsafe_allow_html=True)
         for insight in metrics.get("key_findings", []):
-            st.write(f"• {insight}")
+            st.write(f"• {safe_markdown(insight)}")
         st.markdown('</div>', unsafe_allow_html=True)
     with col_out_r:
         st.markdown(
@@ -278,7 +301,7 @@ if metrics:
         flags = metrics.get("red_flags", [])
         if flags:
             for flag in flags:
-                st.write(f"🔴 {flag}")
+                st.write(f"🔴 {safe_markdown(flag)}")
         else:
             st.write(
                 "🟢 No deceptive reporting patterns or contextual fallacies detected.")
@@ -305,6 +328,9 @@ if metrics:
     elif related_status == "failed":
         st.info("Related coverage couldn't be loaded right now because the news search "
                 "service didn't respond. The analysis above is unaffected.")
+    elif related_status == "rate_limited":
+        st.info("Related coverage was skipped because the app's news-search limit was "
+                "reached. The analysis above is unaffected.")
     elif related_status == "unavailable":
         st.info("Related coverage isn't available because news search is not installed.")
     elif related_status == "not_searched":

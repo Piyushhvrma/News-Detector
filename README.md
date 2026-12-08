@@ -36,7 +36,7 @@ The engine targets the discrepancy between sensational headlines and objective r
 
 * **Frontend Framework:** Streamlit (custom minimalist dark theme)
 * **LLM Orchestration:** Groq Official Python SDK (`openai/gpt-oss-120b` by default)
-* **Live Data Engine:** DuckDuckGo News Streaming Clusters
+* **Live Data Engine:** DuckDuckGo News (via the `ddgs` package)
 * **Content Extraction Engine:** Newspaper3k Scraper Library (with robust text fallbacks)
 * **Language Runtime:** Python 3.10+
 
@@ -70,6 +70,11 @@ Never commit `.env` or `.streamlit/secrets.toml`; both are already in `.gitignor
 | `GROQ_MAX_RETRIES` | `1` | Automatic retries for network errors |
 | `GROQ_REASONING_EFFORT` | `low` | `low` / `medium` / `high` / `none` (gpt-oss models only) |
 | `MAX_INPUT_CHARS` | `5000` | Characters of text sent for analysis |
+| `SESSION_ANALYSES_PER_MINUTE` | `6` | Analyses one browser session may start per minute (`0` = no limit) |
+| `SESSION_SEARCHES_PER_MINUTE` | `10` | Latest News searches one session may start per minute (`0` = no limit) |
+| `GLOBAL_ANALYSES_PER_MINUTE` | `60` | AI requests the whole app may make per minute (`0` = no limit) |
+| `GLOBAL_SEARCHES_PER_MINUTE` | `30` | News searches the whole app may make per minute (`0` = no limit) |
+| `ANALYSIS_CACHE_TTL_SECONDS` | `1800` | How long an identical analysis reuses the earlier result (`0` = off) |
 
 Environment variables take precedence over Streamlit secrets.
 
@@ -84,6 +89,58 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 The test suite fakes Groq, web requests and news search, so it needs no API key or network access.
+
+---
+
+## 🔒 Security
+
+The app fetches user-supplied links and sends untrusted text to an AI model, so it has
+several layers of protection. They reduce risk; they do not make the app immune to attack.
+
+**Fetching links (SSRF protection)** — `core/netguard.py`
+* Only `http`/`https` on ports 80, 443, 8080 and 8443. Links with a username/password,
+  backslashes, control characters or more than 2,048 characters are refused.
+* `localhost`, internal names (`*.local`, `*.internal`, cloud metadata hostnames, single-label
+  names), numeric IP spellings such as `2130706433` or `0x7f000001`, and private, loopback,
+  link-local, multicast, reserved and shared addresses (IPv4 and IPv6, including IPv4-mapped,
+  NAT64, 6to4 and Teredo forms) are refused.
+* The app resolves the hostname itself, refuses it if **any** returned address is not public, and
+  then connects to that exact validated address (TLS still verifies the real hostname). A
+  second DNS answer cannot redirect the connection (DNS rebinding).
+* Redirects are followed manually, at most 5, and every hop is checked again in the same way.
+* One 20-second budget covers the whole download (checked after every network read, so a
+  single stalled read can add up to 10 more seconds); pages are limited to 5 MB both as received
+  and after gzip/deflate decompression, so compressed "zip bombs" are stopped. Only HTML and
+  plain-text responses are accepted. Proxy environment variables are not used.
+
+**Prompt injection** — `core/llm.py`
+* Article text is treated as data: it is sent only in the user message, inside a random
+  per-request boundary, and chat-template control tokens in it are neutralized.
+* The system prompt tells the model to ignore instructions found in the content and to report
+  manipulation attempts as a red flag. Text hidden on the page (`display:none`, `hidden`,
+  `aria-hidden`, HTML comments) is removed before analysis.
+* A per-request canary code in the system prompt catches answers that repeat the prompt
+  verbatim; such answers are discarded. A paraphrased leak would not be caught.
+* Output must be JSON and is size-limited and validated, so only the fixed result fields are
+  ever displayed. A model can still be misled by persuasive content: treat verdicts as advisory.
+
+**Displaying untrusted data**
+* Model output, search results and user text are HTML-escaped inside the app's HTML, and
+  Markdown-escaped where Streamlit renders Markdown, so they cannot add links, images or
+  scripts. Story links must be absolute `http(s)` URLs, so `javascript:` links are dropped.
+* Unexpected errors show a generic message instead of a traceback.
+
+**Abuse limits and data limits**
+* Per-session and app-wide per-minute limits on analyses and news searches (configurable,
+  see above). Identical analysis requests reuse the earlier result for 30 minutes, and identical
+  searches for 10 minutes, without calling the services again.
+* Pasted text is limited to 100,000 characters, search topics to 200 characters, search result
+  fields are truncated, and the session history keeps the latest 50 analyses.
+* Limitations: these limits live in the memory of one server process. They reset when the app
+  restarts, are not shared between replicas, and per-session limits reset when a visitor
+  opens a new session. There is no per-IP limit, because Streamlit does not provide a
+  trustworthy client address. For a public deployment with heavy traffic, also set a spending
+  limit in the Groq console.
 
 ---
 

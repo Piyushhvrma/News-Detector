@@ -8,7 +8,7 @@ from streamlit.testing.v1 import AppTest
 
 import core.extraction
 from core.extraction import ExtractionError
-from tests.conftest import ARTICLE_HTML, FAKE_KEY, ROOT
+from tests.conftest import ARTICLE_HTML, FAKE_KEY, ROOT, RatelimitException
 
 TIMEOUT = 60
 APP = str(ROOT / "app.py")
@@ -68,10 +68,17 @@ def test_url_is_fetched_once_per_analysis_and_cached(fetch_counter, fake_groq, f
     assert "System Assessment Status: Credible" in all_markdown(at)
     assert not at.exception and not at.error
 
-    # Same URL again: cached, no second download, but a fresh analysis.
+    # Same URL again: no second download, and the identical analysis request is
+    # answered from the analysis cache instead of a second paid API call.
     at.button[0].click().run()
-    assert len(fetch_counter) == 1 and len(fake_groq.calls) == 2
+    assert len(fetch_counter) == 1 and len(fake_groq.calls) == 1
     assert len(at.session_state.history) == 2
+    assert "System Assessment Status: Credible" in all_markdown(at)
+
+    # A different category is a different request.
+    at.selectbox[0].select("Politics").run()
+    at.button[0].click().run()
+    assert len(fake_groq.calls) == 2
 
 
 def test_extraction_failure_shows_clear_message_and_skips_ai(env, fake_groq):
@@ -187,7 +194,7 @@ def test_latest_news_searches_once_and_verifies_exact_story(env, fake_groq, fake
 
     assert fake_ddgs.calls == ["IPL Cricket News"]  # no re-search on click
     assert len(fake_groq.calls) == 1
-    assert fake_groq.calls[0]["messages"][1]["content"] == "Title: Story 2\nBody: Body 2"
+    assert "\nTitle: Story 2\nBody: Body 2\n" in fake_groq.calls[0]["messages"][1]["content"]
     record = at.session_state.history[-1]
     assert record["snippet"] == "Story 2" and record["source_url"] == "https://news.example/2"
     assert record["related_status"] == "not_searched"
@@ -205,8 +212,6 @@ def test_latest_news_search_only_on_submit(env, fake_ddgs):
 
 
 def test_latest_news_error_and_empty_states(env, fake_ddgs):
-    from duckduckgo_search.exceptions import RatelimitException
-
     fake_ddgs.error = RatelimitException("202 Ratelimit")
     at = AppTest.from_file(LATEST, default_timeout=TIMEOUT).run()
     assert "limiting requests" in texts(at.error) and not at.exception

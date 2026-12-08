@@ -1,24 +1,22 @@
 """Article extraction from a news URL.
 
-One controlled download (size cap, timeouts, content-type check) feeds both
-newspaper3k and a dependency-free fallback that drops script/style/navigation.
-
-Note: this module validates URL *shape* only. Blocking private/internal network
-addresses (SSRF protection) is scheduled for Phase 1B.
+All network access goes through ``core.netguard.safe_get``, which enforces the SSRF
+policy (public addresses only, validated DNS, IP-pinned connections, re-validated
+redirects) plus a total time budget and a byte cap that also applies after
+decompression. One download feeds both newspaper3k and a dependency-free fallback
+that drops scripts, styles, navigation and visually hidden elements.
 """
 
 from __future__ import annotations
 
 import logging
 import re
-import time
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Callable, Optional
-from urllib.parse import urlsplit, urlunsplit
 
-import requests
-import urllib3
+from core import netguard
+from core.netguard import FetchError
 
 try:
     from newspaper import Article
@@ -27,22 +25,34 @@ try:
 except ImportError:  # pragma: no cover - depends on the environment
     NEWSPAPER_AVAILABLE = False
 
+try:
+    import lxml.html
+
+    LXML_AVAILABLE = True
+except ImportError:  # pragma: no cover - lxml ships with newspaper3k
+    LXML_AVAILABLE = False
+
 logger = logging.getLogger("news_detector.extraction")
 
 MIN_ARTICLE_CHARS = 200          # less than this is not a usable article
 MAX_ARTICLE_CHARS = 50_000       # longer text is cut (the model sees far less anyway)
-MAX_RESPONSE_BYTES = 5 * 1024 * 1024
-CONNECT_TIMEOUT_SECONDS = 5
-READ_TIMEOUT_SECONDS = 10
-TOTAL_DOWNLOAD_SECONDS = 20
-_CHUNK_BYTES = 64 * 1024
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024   # applies to raw AND decompressed bytes
+TOTAL_DOWNLOAD_SECONDS = 20      # whole fetch: DNS, connect, redirects and body
+                                 # (worst case: plus one stalled read, at most 10 s)
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
+_REQUEST_HEADERS = {
+    "User-Agent": _USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml;q=0.9,text/plain;q=0.8",
+    "Accept-Encoding": "gzip, deflate",
+    "Accept-Language": "en;q=0.9,*;q=0.5",
+}
 _ACCEPTED_CONTENT_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
 
 _PASTE_HINT = " You can paste the article text into the text box instead."
+_NO_PASTE_HINT_KINDS = {"invalid_url", "blocked", "blocked_redirect"}
 
 
 class ExtractionError(Exception):
@@ -63,49 +73,25 @@ class ExtractedArticle:
     method: str  # "newspaper" or "fallback"
 
 
+def _from_fetch_error(exc: FetchError) -> ExtractionError:
+    hint = "" if exc.kind in _NO_PASTE_HINT_KINDS else _PASTE_HINT
+    return ExtractionError(exc.user_message + hint, kind=exc.kind)
+
+
 # --------------------------------------------------------------------------- URL
 
 
 def normalize_url(raw: str) -> str:
-    """Return a canonical http(s) URL or raise ExtractionError.
+    """Return a canonical http(s) URL or raise ExtractionError (no network access).
 
-    Adds https:// when the scheme is missing (e.g. "www.bbc.com/news/x"),
-    lowercases scheme and host, and drops the #fragment.
+    Adds https:// when the scheme is missing (e.g. "www.bbc.com/news/x"), lowercases
+    scheme and host, drops the #fragment, and applies the static SSRF policy
+    (no credentials, internal hostnames, private IP literals or odd ports).
     """
-    text = (raw or "").strip()
-    if not text:
-        raise ExtractionError("Please enter a link to analyze.", kind="invalid_url")
-    if re.search(r"\s", text):
-        raise ExtractionError("That link contains spaces. Please check it and try again.",
-                              kind="invalid_url")
-    if text.startswith("//"):
-        text = "https:" + text
-    elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", text):
-        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:(?!\d)", text):  # mailto:, javascript:, ...
-            raise ExtractionError("Only http:// and https:// links are supported.",
-                                  kind="invalid_url")
-        text = "https://" + text
-
     try:
-        parts = urlsplit(text)
-        host = parts.hostname or ""
-        port = parts.port  # raises ValueError for an invalid port
-    except ValueError:
-        raise ExtractionError("That doesn't look like a valid web link.", kind="invalid_url")
-
-    scheme = parts.scheme.lower()
-    if scheme not in ("http", "https"):
-        raise ExtractionError("Only http:// and https:// links are supported.",
-                              kind="invalid_url")
-    if not host or "." not in host:
-        raise ExtractionError("That doesn't look like a valid web link.", kind="invalid_url")
-
-    netloc = host.lower()
-    if ":" in netloc:  # IPv6 literal
-        netloc = f"[{netloc}]"
-    if port is not None:
-        netloc = f"{netloc}:{port}"
-    return urlunsplit((scheme, netloc, parts.path or "/", parts.query, ""))
+        return netguard.normalize_url(raw).url
+    except FetchError as exc:
+        raise _from_fetch_error(exc)
 
 
 # ---------------------------------------------------------------------- download
@@ -128,103 +114,40 @@ def _decode(body: bytes, content_type: str) -> str:
     return body.decode("utf-8", errors="replace")
 
 
-def _http_error_message(status: int) -> str:
-    if status in (401, 402, 403):
-        return ("The website refused access to this page (it may require a login, have a "
-                "paywall, or block automated readers).")
-    if status in (404, 410):
-        return "That page could not be found (the link may be broken or removed)."
-    if status == 429:
-        return "The website is limiting requests right now. Please try again later."
-    if status >= 500:
-        return f"The website returned a server error (HTTP {status}). Please try again later."
-    return f"The website returned an error (HTTP {status})."
-
-
 def fetch_html(url: str) -> tuple[str, str]:
-    """Download a page. Returns (html, final_url). Raises ExtractionError."""
+    """Download a page safely. Returns (html, final_url). Raises ExtractionError."""
     try:
-        response = requests.get(
+        result = netguard.safe_get(
             url,
-            headers={"User-Agent": _USER_AGENT,
-                     "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5"},
-            timeout=(CONNECT_TIMEOUT_SECONDS, READ_TIMEOUT_SECONDS),
-            stream=True,
-            allow_redirects=True,
+            headers=_REQUEST_HEADERS,
+            max_bytes=MAX_RESPONSE_BYTES,
+            total_seconds=TOTAL_DOWNLOAD_SECONDS,
+            accepted_content_types=_ACCEPTED_CONTENT_TYPES,
         )
-    except requests.exceptions.Timeout:
-        raise ExtractionError("The website took too long to respond." + _PASTE_HINT,
-                              kind="timeout")
-    except requests.exceptions.TooManyRedirects:
-        raise ExtractionError("The link redirects too many times." + _PASTE_HINT,
-                              kind="network")
-    except requests.exceptions.ConnectionError:
-        raise ExtractionError("Could not connect to that website. Check the link and your "
-                              "connection." + _PASTE_HINT, kind="network")
-    except requests.exceptions.RequestException:
-        raise ExtractionError("That link could not be opened." + _PASTE_HINT, kind="network")
-
-    with response:
-        if response.status_code >= 400:
-            raise ExtractionError(_http_error_message(response.status_code) + _PASTE_HINT,
-                                  kind="http_error")
-
-        content_type = response.headers.get("Content-Type", "").lower()
-        if content_type and not any(t in content_type for t in _ACCEPTED_CONTENT_TYPES):
-            kind = content_type.split(";")[0].strip() or "unknown"
-            raise ExtractionError(
-                f"This link points to a file ({kind}), not a news article page." + _PASTE_HINT,
-                kind="unsupported_content",
-            )
-
-        declared = response.headers.get("Content-Length", "")
-        if declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
-            raise ExtractionError("This page is too large to analyze." + _PASTE_HINT,
-                                  kind="too_large")
-
-        body = _read_body(response.raw, time.monotonic() + TOTAL_DOWNLOAD_SECONDS)
-        return _decode(body, content_type), response.url or url
-
-
-def _read_body(raw, deadline: float) -> bytes:
-    """Read the response body, enforcing the size cap and the total time budget.
-
-    ``read1`` returns after a single network read, so the deadline is checked after
-    every read. (``iter_content`` blocks until a whole chunk arrives, so a server that
-    trickles bytes could hold the request open far past the budget.) Worst case is the
-    budget plus one READ_TIMEOUT_SECONDS.
-    """
-    read1 = getattr(raw, "read1", None)
-    chunks, total = [], 0
-    try:
-        while True:
-            if time.monotonic() > deadline:
-                raise ExtractionError("The website took too long to send the page."
-                                      + _PASTE_HINT, kind="timeout")
-            if read1 is not None:
-                chunk = read1(_CHUNK_BYTES, decode_content=True)
-            else:  # urllib3 < 2 has no read1; small reads keep the deadline checks frequent
-                chunk = raw.read(1024, decode_content=True)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_RESPONSE_BYTES:
-                raise ExtractionError("This page is too large to analyze." + _PASTE_HINT,
-                                      kind="too_large")
-            chunks.append(chunk)
-    except (urllib3.exceptions.TimeoutError, TimeoutError):
-        raise ExtractionError("The website took too long to send the page." + _PASTE_HINT,
-                              kind="timeout")
-    except (urllib3.exceptions.HTTPError, requests.exceptions.RequestException, OSError):
-        raise ExtractionError("The download was interrupted." + _PASTE_HINT, kind="network")
-    return b"".join(chunks)
+    except FetchError as exc:
+        raise _from_fetch_error(exc)
+    return _decode(result.body, result.content_type), result.final_url
 
 
 # ---------------------------------------------------------------------- parsing
 
 
+_HIDDEN_STYLE_RE = re.compile(
+    r"display:none|visibility:hidden|font-size:0(?![.\d]*[1-9])|opacity:0(?![.\d]*[1-9])")
+
+
+def _is_hidden(attrs: dict) -> bool:
+    """True for elements a reader never sees (a common place to hide injected text)."""
+    if "hidden" in attrs:
+        return True
+    if (attrs.get("aria-hidden") or "").strip().lower() == "true":
+        return True
+    style = re.sub(r"\s+", "", (attrs.get("style") or "").lower())
+    return bool(_HIDDEN_STYLE_RE.search(style))
+
+
 class _TextExtractor(HTMLParser):
-    """Collects visible text, skipping scripts, styles and page chrome."""
+    """Collects visible text, skipping scripts, styles, page chrome and hidden elements."""
 
     SKIP = {"script", "style", "noscript", "template", "svg", "iframe", "canvas",
             "head", "nav", "footer", "aside", "form", "button", "select", "figure"}
@@ -239,11 +162,20 @@ class _TextExtractor(HTMLParser):
         self._skip_depth = 0
         self._paragraph_depth = 0
         self._in_title = False
+        self._hidden_tag: Optional[str] = None
+        self._hidden_nest = 0
         self.title_parts: list[str] = []
         self.all_parts: list[str] = []
         self.paragraph_parts: list[str] = []
 
     def handle_starttag(self, tag, attrs):
+        if self._hidden_tag is not None:
+            if tag == self._hidden_tag:
+                self._hidden_nest += 1
+            return
+        if tag not in self.VOID and _is_hidden({k.lower(): v for k, v in attrs}):
+            self._hidden_tag, self._hidden_nest = tag, 1
+            return
         if tag == "title":
             self._in_title = True
         if tag in self.VOID:
@@ -258,6 +190,12 @@ class _TextExtractor(HTMLParser):
             self.all_parts.append("\n")
 
     def handle_endtag(self, tag):
+        if self._hidden_tag is not None:
+            if tag == self._hidden_tag:
+                self._hidden_nest -= 1
+                if self._hidden_nest <= 0:
+                    self._hidden_tag = None
+            return
         if tag == "title":
             self._in_title = False
         if tag in self.SKIP and self._skip_depth:
@@ -269,6 +207,8 @@ class _TextExtractor(HTMLParser):
             self.all_parts.append("\n")
 
     def handle_data(self, data):
+        if self._hidden_tag is not None:
+            return
         if self._in_title:
             self.title_parts.append(data)
             return
@@ -284,6 +224,37 @@ def clean_text(text: str) -> str:
     lines = [re.sub(r"[ \t\r\f\v ]+", " ", line).strip() for line in text.split("\n")]
     cleaned = "\n".join(line for line in lines if line)
     return cleaned.strip()
+
+
+_HIDDEN_XPATH = (
+    "//*[@hidden] | //*[translate(@aria-hidden, 'TRUE', 'true')='true'] | //*[@style]"
+)
+
+
+def strip_hidden_elements(html: str) -> str:
+    """Remove visually hidden elements and comments before any text extraction.
+
+    Hidden text is invisible to readers but would otherwise reach the model, which
+    makes it a convenient place to plant instructions. Best effort: CSS classes and
+    external stylesheets can still hide text and are not evaluated.
+    """
+    if not LXML_AVAILABLE or not html.strip():
+        return html
+    try:
+        doc = lxml.html.document_fromstring(html)
+        for comment in doc.xpath("//comment()"):
+            if comment.getparent() is not None:
+                comment.drop_tree()
+        for element in doc.xpath(_HIDDEN_XPATH):
+            if element.getparent() is None:
+                continue
+            attrs = {k.lower(): v for k, v in element.attrib.items()}
+            if _is_hidden(attrs):
+                element.drop_tree()
+        return lxml.html.tostring(doc, encoding="unicode")
+    except Exception as exc:  # malformed markup: keep the original, the fallback also filters
+        logger.info("Hidden-element cleanup skipped: %s", type(exc).__name__)
+        return html
 
 
 def html_to_text(html: str) -> tuple[str, str]:
@@ -325,6 +296,7 @@ def extract_article(
     if not html or not html.strip():
         raise ExtractionError("The page was empty." + _PASTE_HINT, kind="no_content")
 
+    html = strip_hidden_elements(html)
     title, text = _newspaper_extract(final_url, html)
     method = "newspaper"
     if len(text) < MIN_ARTICLE_CHARS:

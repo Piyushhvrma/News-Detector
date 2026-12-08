@@ -35,6 +35,16 @@ DEFAULT_MAX_INPUT_CHARS = 5000
 # How long a successfully extracted article is reused for the same URL.
 EXTRACTION_CACHE_TTL_SECONDS = 30 * 60
 
+# Abuse limits (in-memory, per server process; 0 disables a limit). See core/ratelimit.py.
+DEFAULT_SESSION_ANALYSES_PER_MINUTE = 6
+DEFAULT_SESSION_SEARCHES_PER_MINUTE = 10
+DEFAULT_GLOBAL_ANALYSES_PER_MINUTE = 60
+DEFAULT_GLOBAL_SEARCHES_PER_MINUTE = 30
+# How long an identical analysis request reuses the previous result (0 disables).
+DEFAULT_ANALYSIS_CACHE_TTL_SECONDS = 30 * 60
+# Longest pasted text accepted (only the first MAX_INPUT_CHARS are sent to the model).
+MAX_PASTED_CHARS = 100_000
+
 _REASONING_EFFORTS = ("low", "medium", "high")
 # Groq documents reasoning_effort for these models only.
 _REASONING_EFFORT_MODEL_PREFIXES = ("openai/gpt-oss",)
@@ -50,6 +60,11 @@ class Settings:
     max_completion_tokens: int = DEFAULT_MAX_COMPLETION_TOKENS
     reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT
     max_input_chars: int = DEFAULT_MAX_INPUT_CHARS
+    session_analyses_per_minute: int = DEFAULT_SESSION_ANALYSES_PER_MINUTE
+    session_searches_per_minute: int = DEFAULT_SESSION_SEARCHES_PER_MINUTE
+    global_analyses_per_minute: int = DEFAULT_GLOBAL_ANALYSES_PER_MINUTE
+    global_searches_per_minute: int = DEFAULT_GLOBAL_SEARCHES_PER_MINUTE
+    analysis_cache_ttl: int = DEFAULT_ANALYSIS_CACHE_TTL_SECONDS
 
     @property
     def has_api_key(self) -> bool:
@@ -155,6 +170,26 @@ def load_settings(
         reasoning_effort=_parse_reasoning_effort(get("GROQ_REASONING_EFFORT")),
         max_input_chars=_parse_number(
             "MAX_INPUT_CHARS", get("MAX_INPUT_CHARS"), DEFAULT_MAX_INPUT_CHARS, int, 200, 50000,
+        ),
+        session_analyses_per_minute=_parse_number(
+            "SESSION_ANALYSES_PER_MINUTE", get("SESSION_ANALYSES_PER_MINUTE"),
+            DEFAULT_SESSION_ANALYSES_PER_MINUTE, int, 0, 1000,
+        ),
+        session_searches_per_minute=_parse_number(
+            "SESSION_SEARCHES_PER_MINUTE", get("SESSION_SEARCHES_PER_MINUTE"),
+            DEFAULT_SESSION_SEARCHES_PER_MINUTE, int, 0, 1000,
+        ),
+        global_analyses_per_minute=_parse_number(
+            "GLOBAL_ANALYSES_PER_MINUTE", get("GLOBAL_ANALYSES_PER_MINUTE"),
+            DEFAULT_GLOBAL_ANALYSES_PER_MINUTE, int, 0, 100000,
+        ),
+        global_searches_per_minute=_parse_number(
+            "GLOBAL_SEARCHES_PER_MINUTE", get("GLOBAL_SEARCHES_PER_MINUTE"),
+            DEFAULT_GLOBAL_SEARCHES_PER_MINUTE, int, 0, 100000,
+        ),
+        analysis_cache_ttl=_parse_number(
+            "ANALYSIS_CACHE_TTL_SECONDS", get("ANALYSIS_CACHE_TTL_SECONDS"),
+            DEFAULT_ANALYSIS_CACHE_TTL_SECONDS, int, 0, 86400,
         ),
     )
 

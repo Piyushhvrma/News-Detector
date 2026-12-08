@@ -5,11 +5,14 @@ import streamlit as st
 
 from core.config import get_settings
 from core.llm import AnalysisError, analyze_content
-from core.render import esc, safe_url
-from core.search import DDG_AVAILABLE, SearchError, search_news
+from core.ratelimit import session_allow, wait_message
+from core.render import esc, hide_error_details, safe_markdown, safe_url
+from core.search import DDG_AVAILABLE, MAX_QUERY_CHARS, SearchError, search_news
+from core.session import append_history
 
 st.set_page_config(page_title="Latest Streaming News", page_icon="📰",
                    layout="wide", initial_sidebar_state="expanded")
+hide_error_details()
 
 st.markdown("""
 <style>
@@ -65,6 +68,11 @@ def verify_story(item: dict) -> None:
                        "to your .env file or Streamlit secrets.",
         }
         return
+    wait = session_allow(st.session_state, "analysis", settings.session_analyses_per_minute)
+    if wait:
+        feed["verifications"][item["id"]] = {"ok": False,
+                                             "message": wait_message(wait, "analyses")}
+        return
     with st.spinner("Analyzing this story..."):
         try:
             metrics = analyze_content(
@@ -90,7 +98,7 @@ def verify_story(item: dict) -> None:
         "related_status": "not_searched",
         "source_url": item.get("url") or None,
     }
-    st.session_state.history.append(record)
+    append_history(st.session_state, record)
     st.session_state.active_result = record
     feed["verifications"][item["id"]] = {
         "ok": True,
@@ -100,7 +108,7 @@ def verify_story(item: dict) -> None:
 
 
 if not DDG_AVAILABLE:
-    st.error("Dependency Error: Run 'pip install duckduckgo-search' to enable feeds.")
+    st.error("Dependency Error: Run 'pip install ddgs' to enable feeds.")
 else:
     with st.form("latest_news_search"):
         stream_topic = st.text_input(
@@ -108,10 +116,17 @@ else:
         search_requested = st.form_submit_button("Search News")
 
     if search_requested:
-        if stream_topic.strip():
-            run_search(stream_topic)
-        else:
+        if not stream_topic.strip():
             st.warning("Please enter a topic to search for.")
+        elif len(stream_topic.strip()) > MAX_QUERY_CHARS:
+            st.warning(f"Please use a shorter topic (at most {MAX_QUERY_CHARS} characters).")
+        else:
+            wait = session_allow(st.session_state, "search",
+                                 settings.session_searches_per_minute)
+            if wait:
+                st.warning(wait_message(wait, "news searches"))
+            else:
+                run_search(stream_topic)
     elif not feed["searched"]:
         # One initial search per session keeps the feed populated on first visit,
         # as before; after that the page only searches when asked.
@@ -120,7 +135,8 @@ else:
     if feed["error"]:
         st.error(feed["error"])
     elif feed["searched"] and not feed["results"]:
-        st.info(f"No news stories found for “{feed['query']}”. Try a broader topic.")
+        st.info(f"No news stories found for “{safe_markdown(feed['query'])}”. "
+                "Try a broader topic.")
 
     for item in feed["results"]:
         href = safe_url(item.get("url"))
